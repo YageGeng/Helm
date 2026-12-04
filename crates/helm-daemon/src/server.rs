@@ -17,7 +17,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
-use crate::host::ProcessHost;
+use crate::host::{EVENT_BACKLOG, ProcessHost};
 
 /// How long a probe of an existing socket may take before it counts as
 /// unknown.
@@ -114,7 +114,8 @@ impl Server {
     }
 
     /// Serves clients until `shutdown` resolves, then terminates every
-    /// process and removes the socket.
+    /// process (killing those that outlive the grace period) and removes
+    /// the socket.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
         let version: Arc<str> = self.version.into();
         tokio::pin!(shutdown);
@@ -136,7 +137,7 @@ impl Server {
             }
         }
         tracing::info!("daemon shutting down");
-        self.host.terminate_all();
+        self.host.shutdown().await;
         if let Err(error) = std::fs::remove_file(&self.socket) {
             tracing::warn!(
                 "removing {} failed: {}",
@@ -144,6 +145,22 @@ impl Server {
                 error
             );
         }
+    }
+}
+
+/// Queues `line` for the client's writer; false means the client must be
+/// dropped, because it is gone or too far behind.
+fn forward(out: &mpsc::Sender<String>, line: String) -> bool {
+    match out.try_send(line) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                "dropping client that fell {} lines behind",
+                EVENT_BACKLOG
+            );
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }
 
@@ -164,7 +181,9 @@ impl Connection {
             LinesCodec::new_with_max_length(MAX_LINE_BYTES),
         );
         let mut sink = FramedWrite::new(write, LinesCodec::new());
-        let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
+        // Bounded like the broadcast backlog: a client that stops reading
+        // is dropped instead of making the daemon buffer for it forever.
+        let (out, mut out_rx) = mpsc::channel::<String>(EVENT_BACKLOG);
         let mut events = self.host.subscribe();
 
         // Replies and events share one writer so lines never interleave.
@@ -181,7 +200,9 @@ impl Connection {
             tokio::select! {
                 line = lines.next() => match line {
                     Some(Ok(line)) => {
-                        if out.send(self.answer(&line)).is_err() {
+                        if !forward(&out, self.answer(&line)) {
+                            // Its writer may be stuck on a full socket.
+                            writer.abort();
                             break;
                         }
                     }
@@ -195,7 +216,8 @@ impl Connection {
                     Ok(event) => {
                         let line = serde_json::to_string(&event)
                             .unwrap_or_default();
-                        if out.send(line).is_err() {
+                        if !forward(&out, line) {
+                            writer.abort();
                             break;
                         }
                     }
@@ -205,6 +227,7 @@ impl Connection {
                             "dropping client that fell {} events behind",
                             missed
                         );
+                        writer.abort();
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,

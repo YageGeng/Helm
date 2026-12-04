@@ -14,14 +14,24 @@ impl Store {
         &self,
         new: NewConversation,
     ) -> Result<Conversation, StoreError> {
+        Self::insert_conversation(&self.pool, new, None).await
+    }
+
+    /// Inserts a conversation through `executor` (the pool or a
+    /// transaction), working in `worktree` on `branch` when given.
+    pub(crate) async fn insert_conversation<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        new: NewConversation,
+        worktree: Option<(&str, &str)>,
+    ) -> Result<Conversation, StoreError> {
         let now = now_ms();
         let conversation: Conversation = logged(
             "creating a conversation",
             sqlx::query_as(
                 "INSERT INTO conversations
                      (id, kind, project_id, agent_id, parent_id, title,
-                      options, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      options, worktree, branch, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  RETURNING *",
             )
             .bind(ConversationId::random())
@@ -31,9 +41,11 @@ impl Store {
             .bind(&new.parent_id)
             .bind(&new.title)
             .bind(Json(&new.options))
+            .bind(worktree.map(|(path, _)| path))
+            .bind(worktree.map(|(_, branch)| branch))
             .bind(now)
             .bind(now)
-            .fetch_one(&self.pool)
+            .fetch_one(executor)
             .await,
         )?;
         tracing::info!(
@@ -205,36 +217,6 @@ impl Store {
         )
         .await?;
         self.update_conversation(id, "branch = ?", branch.to_owned())
-            .await
-    }
-
-    /// Renames a conversation.
-    pub async fn rename_conversation(
-        &self,
-        id: &ConversationId,
-        title: &str,
-    ) -> Result<(), StoreError> {
-        self.update_conversation(id, "title = ?", title.to_owned())
-            .await
-    }
-
-    /// Pins or unpins a conversation.
-    pub async fn pin_conversation(
-        &self,
-        id: &ConversationId,
-        pinned: bool,
-    ) -> Result<(), StoreError> {
-        self.update_conversation(id, "pinned = ?", pinned).await
-    }
-
-    /// Archives a conversation, or restores it with `false`.
-    pub async fn archive_conversation(
-        &self,
-        id: &ConversationId,
-        archived: bool,
-    ) -> Result<(), StoreError> {
-        tracing::info!("conversation {} archived: {}", id, archived);
-        self.update_conversation(id, "archived_at = ?", archived.then(now_ms))
             .await
     }
 }

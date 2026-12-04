@@ -41,7 +41,9 @@ impl Queue {
             urgent,
         };
         if urgent {
-            self.entries.push_front(entry);
+            // After the urgent ones already waiting, so they keep their order.
+            let at = self.entries.iter().take_while(|e| e.urgent).count();
+            self.entries.insert(at, entry);
         } else {
             self.entries.push_back(entry);
         }
@@ -130,8 +132,10 @@ mod tests {
         let mut queue = Queue::default();
         queue.push(text("later"), false);
         let urgent = queue.push(text("now"), true);
+        queue.push(text("now too"), true);
         assert!(!urgent.is_empty());
         assert_eq!(queue.next(false), Some(text("now")));
+        assert_eq!(queue.next(false), Some(text("now too")));
         assert_eq!(queue.next(false), None);
         let left =
             queue.state(&helm_protocol::model::ConversationId(String::new()));

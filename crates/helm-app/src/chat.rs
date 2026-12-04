@@ -15,13 +15,141 @@ use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 use nsh_core::t;
 use tokio::sync::mpsc;
+use typed_builder::TypedBuilder;
 
+use crate::images::PendingImage;
+use crate::ui::Tone;
 use crate::{BODY, Icon, Route, SMALL, TITLE_BAR, Workspace, token, ui};
 
 /// Reading column width (`--page-reading`).
 pub(crate) const PAGE_READING: f32 = 800.0;
-/// Items loaded when a conversation opens.
+/// Items loaded when a conversation opens, and per "load earlier" press.
 const PAGE: u32 = 200;
+
+/// Which of the two chat columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Left,
+    Right,
+}
+
+/// One chat column: the conversation it shows and everything its page
+/// holds, so two conversations can stand side by side (§6.1).
+#[derive(Clone, Copy, TypedBuilder)]
+pub(crate) struct ChatPane {
+    /// The shell around it.
+    pub(crate) workspace: Workspace,
+    /// Which column it is.
+    side: Side,
+    /// Its composer, for Ctrl+1 / Ctrl+2 to focus.
+    #[builder(default = element_ref())]
+    pub(crate) composer: ElementRef,
+    /// The conversation it shows.
+    #[builder(default = signal(None))]
+    pub(crate) conversation: Signal<Option<ConversationId>>,
+    /// The conversation's loaded chat items; `chat` says when they change.
+    #[builder(default = stored(ChatLog::default()))]
+    log: Stored<ChatLog>,
+    /// The rows of the stream: each item's seq and stamp, so streaming into
+    /// one item changes one row without cloning or comparing the others.
+    #[builder(default = signal(Vec::new()))]
+    chat: Signal<Vec<(i64, u64)>>,
+    /// What the conversation's agent offers to set.
+    #[builder(default = signal(Vec::new()))]
+    pub(crate) config: Signal<Vec<helm_protocol::model::ConfigOption>>,
+    /// The conversation's queued messages.
+    #[builder(default = signal(None))]
+    pub(crate) queue: Signal<Option<helm_protocol::core::QueueState>>,
+    /// Images pasted into the composer, to send with the draft.
+    #[builder(default = signal(Vec::new()))]
+    pub(crate) images: Signal<Vec<PendingImage>>,
+    /// Files matching the `@` word being typed.
+    #[builder(default = signal(Vec::new()))]
+    pub(crate) mentions: Signal<Vec<String>>,
+    /// The send card is open.
+    #[builder(default = signal(false))]
+    pub(crate) send_card: Signal<bool>,
+    /// The category whose picker is open.
+    #[builder(default = signal(None))]
+    pub(crate) picker: Signal<Option<String>>,
+    /// What the user is writing.
+    #[builder(default = signal(String::new()))]
+    pub(crate) draft: Signal<String>,
+    /// Why the last request failed, shown above the composer.
+    #[builder(default = signal(None))]
+    pub(crate) notice: Signal<Option<String>>,
+}
+
+/// A column's loaded chat items by seq, each stamped by the write that
+/// last changed it.
+#[derive(Debug, Default)]
+pub(crate) struct ChatLog {
+    /// Stamp and item, sorted by seq.
+    items: Vec<(u64, ChatItem)>,
+    /// The last stamp given.
+    stamp: u64,
+}
+
+impl ChatLog {
+    /// Puts `item` in its place by seq; an item already held under its seq
+    /// is replaced only with `replace` (a notification is newer than a
+    /// page loaded meanwhile).
+    fn merge(&mut self, item: ChatItem, replace: bool) {
+        self.stamp += 1;
+        let stamped = (self.stamp, item);
+        match self
+            .items
+            .binary_search_by_key(&stamped.1.seq, |(_, held)| held.seq)
+        {
+            Ok(index) if replace => {
+                if let Some(held) = self.items.get_mut(index) {
+                    *held = stamped;
+                }
+            }
+            Ok(_) => {}
+            Err(index) => self.items.insert(index, stamped),
+        }
+    }
+
+    /// Each item's seq and stamp, in order.
+    fn rows(&self) -> Vec<(i64, u64)> {
+        self.items
+            .iter()
+            .map(|(stamp, item)| (item.seq, *stamp))
+            .collect()
+    }
+
+    /// The item of `seq`.
+    fn get(&self, seq: i64) -> Option<&ChatItem> {
+        self.items
+            .binary_search_by_key(&seq, |(_, held)| held.seq)
+            .ok()
+            .and_then(|index| self.items.get(index))
+            .map(|(_, item)| item)
+    }
+
+    /// The oldest loaded item's seq.
+    fn first_seq(&self) -> Option<i64> {
+        self.items.first().map(|(_, item)| item.seq)
+    }
+
+    /// The newest permission request still waiting for an answer; only
+    /// permission items are parsed.
+    fn pending_permission(&self) -> Option<PermissionItem> {
+        self.items
+            .iter()
+            .rev()
+            .filter(|(_, item)| item.kind == "permission")
+            .find_map(|(_, item)| match ChatContent::try_from(item) {
+                Ok(ChatContent::Permission(request))
+                    if request.outcome.is_none() =>
+                {
+                    Some(request)
+                }
+                _ => None,
+            })
+    }
+}
 
 /// How a chat item reads in the stream, apart from its styling.
 trait Present {
@@ -149,33 +277,37 @@ impl Workspace {
         });
     }
 
+    /// The columns showing conversation `id`.
+    fn showing(self, id: &ConversationId) -> Vec<ChatPane> {
+        self.panes.with(|panes| {
+            panes
+                .iter()
+                .copied()
+                .filter(|pane| {
+                    pane.conversation
+                        .with_untracked(|shown| shown.as_ref() == Some(id))
+                })
+                .collect()
+        })
+    }
+
     /// Applies one notification.
     fn apply(self, event: CoreEvent) {
         match event {
             CoreEvent::ChatItem(item) => {
-                let open = matches!(
-                    self.route.get_untracked(),
-                    Route::Conversation(id) if id == item.conversation_id
-                );
-                if open {
-                    self.chat.update(|items| {
-                        match items
-                            .binary_search_by_key(&item.seq, |held| held.seq)
-                        {
-                            Ok(index) => {
-                                if let Some(held) = items.get_mut(index) {
-                                    *held = item;
-                                }
-                            }
-                            Err(index) => items.insert(index, item),
-                        }
-                    });
+                for pane in self.showing(&item.conversation_id) {
+                    let item = item.clone();
+                    pane.edit_log(|log| log.merge(item, true));
                 }
             }
-            CoreEvent::QueueChanged(queue) => self.show_queue(queue),
+            CoreEvent::QueueChanged(queue) => {
+                for pane in self.showing(&queue.conversation_id) {
+                    pane.queue.set(Some(queue.clone()));
+                }
+            }
             CoreEvent::ConfigChanged(config) => {
-                if self.open_id_untracked() == Some(config.conversation_id) {
-                    self.config.set(config.options);
+                for pane in self.showing(&config.conversation_id) {
+                    pane.config.set(config.options.clone());
                 }
             }
             CoreEvent::ConversationChanged(conversation) => {
@@ -188,10 +320,18 @@ impl Workspace {
                     self.status_changed(before, &conversation);
                 }
                 self.conversations.update(|all| {
-                    if let Some(held) =
-                        all.iter_mut().find(|held| held.id == conversation.id)
+                    match all.iter_mut().find(|held| held.id == conversation.id)
                     {
-                        *held = conversation;
+                        Some(held) => *held = conversation,
+                        // New to this window (a task started in the core):
+                        // listed at once, newest first.
+                        None => {
+                            tracing::info!(
+                                "conversation {} appeared",
+                                conversation.id
+                            );
+                            all.insert(0, conversation);
+                        }
                     }
                 });
             }
@@ -201,43 +341,60 @@ impl Workspace {
             CoreEvent::TerminalExit(exit) => self.terminal_exit(exit),
         }
     }
+}
 
-    /// Opens a conversation and loads its latest items.
-    pub(crate) fn open_conversation(self, id: ConversationId) {
-        self.route.set(Route::Conversation(id.clone()));
-        self.chat.set(Vec::new());
+impl ChatPane {
+    /// Shows `id` in this column and loads its latest items. The draft
+    /// and pasted images belong to the column, so they are cleared too.
+    pub(crate) fn open(self, id: ConversationId) {
+        self.conversation.set(Some(id.clone()));
+        self.edit_log(|log| *log = ChatLog::default());
         self.notice.set(None);
+        self.draft.set(String::new());
+        self.images.set(Vec::new());
         self.load_config(id.clone());
         self.load_queue(id.clone());
         self.send_card.set(false);
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.load_page(id, None);
+    }
+
+    /// Changes the loaded items with `edit`, then shows the result.
+    fn edit_log(self, edit: impl FnOnce(&mut ChatLog)) {
+        let rows = self.log.with(|log| {
+            edit(log);
+            log.rows()
+        });
+        self.chat.set(rows);
+    }
+
+    /// Loads a page of `id`'s items, the latest or those `before` a seq,
+    /// into the column if it still shows `id`.
+    fn load_page(self, id: ConversationId, before: Option<i64>) {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             let page = ListChatItems {
                 conversation_id: id.clone(),
                 after: None,
-                before: None,
+                before,
                 limit: PAGE,
             };
-            match client.call(page).await {
-                // Notifications may have arrived meanwhile; merge, newest wins.
-                Ok(loaded) => self.chat.update(|items| {
-                    let mut merged = loaded;
-                    for item in items.drain(..) {
-                        match merged
-                            .binary_search_by_key(&item.seq, |held| held.seq)
-                        {
-                            Ok(index) => {
-                                if let Some(held) = merged.get_mut(index) {
-                                    *held = item;
-                                }
-                            }
-                            Err(index) => merged.insert(index, item),
+            let reply = client.call(page).await;
+            if self.open_id_untracked().as_ref() != Some(&id) {
+                tracing::info!("dropped a page of {}: the column moved on", id);
+                return;
+            }
+            match reply {
+                // Notifications may have arrived meanwhile; they are newer.
+                Ok(loaded) => {
+                    tracing::debug!("loaded {} items of {}", loaded.len(), id);
+                    self.edit_log(|log| {
+                        for item in loaded {
+                            log.merge(item, false);
                         }
-                    }
-                    *items = merged;
-                }),
+                    });
+                }
                 Err(error) => {
                     tracing::warn!("loading {} failed: {}", id, error);
                     self.notice
@@ -247,20 +404,33 @@ impl Workspace {
         });
     }
 
+    /// Loads the page before the oldest loaded item.
+    fn load_older(self) {
+        let (Some(id), Some(first)) = (
+            self.open_id_untracked(),
+            self.log.with(|log| log.first_seq()),
+        ) else {
+            return;
+        };
+        tracing::info!("loading items of {} before {}", id, first);
+        self.load_page(id, Some(first));
+    }
+
+    /// Whether items older than the loaded ones exist: seqs start at 1
+    /// without gaps.
+    fn has_older(self) -> bool {
+        self.chat
+            .with(|rows| rows.first().is_some_and(|(seq, _)| *seq > 1))
+    }
+
     /// The open conversation's id, read without subscribing.
     pub(crate) fn open_id_untracked(self) -> Option<ConversationId> {
-        match self.route.get_untracked() {
-            Route::Conversation(id) => Some(id),
-            _ => None,
-        }
+        self.conversation.get_untracked()
     }
 
     /// The open conversation's id.
     fn open_id(self) -> Option<ConversationId> {
-        match self.route.get() {
-            Route::Conversation(id) => Some(id),
-            _ => None,
-        }
+        self.conversation.get()
     }
 
     /// Whether the open conversation is in a turn.
@@ -268,7 +438,7 @@ impl Workspace {
         let Some(id) = self.open_id() else {
             return false;
         };
-        self.conversations.with(|all| {
+        self.workspace.conversations.with(|all| {
             all.iter().any(|conversation| {
                 conversation.id == id
                     && matches!(
@@ -280,24 +450,19 @@ impl Workspace {
         })
     }
 
-    /// The permission request waiting for an answer, if any.
+    /// The permission request waiting for an answer, if any; it follows
+    /// the stream.
     fn pending_permission(self) -> Option<PermissionItem> {
-        self.chat.with(|items| {
-            items.iter().rev().find_map(|item| {
-                match ChatContent::try_from(item) {
-                    Ok(ChatContent::Permission(request))
-                        if request.outcome.is_none() =>
-                    {
-                        Some(request)
-                    }
-                    _ => None,
-                }
-            })
-        })
+        self.chat.with(|_| ());
+        self.log.with(|log| log.pending_permission())
     }
 
     /// Sends the draft as a new turn.
     pub(crate) fn send_draft(self, delivery: Delivery) {
+        let Some(client) = self.workspace.client() else {
+            tracing::warn!("sending before the core connected");
+            return;
+        };
         let text = self.draft.get_untracked().trim().to_owned();
         let images = self.images.get_untracked();
         let Some(conversation_id) = self.open_id() else {
@@ -309,25 +474,30 @@ impl Workspace {
         self.draft.set(String::new());
         self.images.set(Vec::new());
         self.notice.set(None);
-        self.task(async move {
-            let Some(client) = self.client() else {
-                return;
-            };
+        self.workspace.task(async move {
+            let sent = images.iter().map(|pending| pending.image.clone());
             if let Err(error) = client
                 .call(
                     SendMessage::builder()
                         .conversation_id(conversation_id)
                         .text(text.clone())
                         .delivery(delivery)
-                        .images(images.clone())
+                        .images(sent.collect())
                         .build(),
                 )
                 .await
             {
                 tracing::warn!("sending failed: {}", error);
-                // Give the text and images back so nothing is lost.
-                self.draft.set(text);
-                self.images.set(images);
+                // Give the text and images back so nothing is lost, without
+                // overwriting what was written since.
+                self.draft.update(|draft| {
+                    *draft = if draft.trim().is_empty() {
+                        text
+                    } else {
+                        format!("{text}\n{draft}")
+                    };
+                });
+                self.images.update(|now| now.extend(images));
                 self.notice
                     .set(Some(t!("发送失败：%{error}", error = error)));
             }
@@ -339,8 +509,8 @@ impl Workspace {
         let Some(conversation_id) = self.open_id() else {
             return;
         };
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             if let Err(error) =
@@ -358,8 +528,8 @@ impl Workspace {
         let Some(conversation_id) = self.open_id() else {
             return;
         };
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             let answer = RespondPermission {
@@ -380,13 +550,17 @@ impl Workspace {
         let Some(id) = self.open_id() else {
             return Vec::new();
         };
-        self.conversations
+        self.workspace
+            .conversations
             .with(|all| all.iter().filter(|c| c.id == id).cloned().collect())
     }
 
     /// The chat page: its header, the stream, then the docks and the
     /// composer.
     pub(crate) fn chat_page(self) -> impl IntoElement {
+        // Found once per change of the stream, shared by the dock and the
+        // composer.
+        let pending = computed(move || self.pending_permission());
         view()
             .flex_1()
             .child(self.chat_header())
@@ -400,10 +574,40 @@ impl Workspace {
                         .pt(px(16.0))
                         .pb(px(16.0))
                         .gap(px(12.0))
+                        .child(when(
+                            move || self.has_older(),
+                            move || {
+                                ui::button(
+                                    t!("加载更早的消息"),
+                                    None,
+                                    Tone::Ghost,
+                                    move || self.load_older(),
+                                )
+                                .self_center()
+                            },
+                        ))
                         .child(each(
                             move || self.chat.get(),
-                            |item| item.seq,
-                            move |item, _| self.chat_row(item),
+                            |(seq, _)| *seq,
+                            move |row, _| {
+                                let seq = row.with_untracked(|(seq, _)| *seq);
+                                let kind = self.log.with(|log| {
+                                    log.get(seq)
+                                        .map(|item| item.kind.clone())
+                                        .unwrap_or_default()
+                                });
+                                // Parsed again only when this row's stamp
+                                // changes.
+                                let content = computed(move || {
+                                    row.with(|_| ());
+                                    self.log.with(|log| {
+                                        log.get(seq).and_then(|item| {
+                                            ChatContent::try_from(item).ok()
+                                        })
+                                    })
+                                });
+                                self.chat_row(&kind, content)
+                            },
                         )),
                 ),
             )
@@ -412,8 +616,8 @@ impl Workspace {
                 move || self.notice_line(),
             ))
             .child(when(
-                move || self.pending_permission().is_some(),
-                move || self.permission_dock(),
+                move || pending.with(Option::is_some),
+                move || self.permission_dock(pending),
             ))
             .child(when(
                 move || self.mentions.with(|paths| !paths.is_empty()),
@@ -428,12 +632,13 @@ impl Workspace {
                 move || self.picker.get().is_some(),
                 move || self.picker_list(),
             ))
-            .child(self.composer())
+            .child(self.composer(pending))
     }
 
     /// The chat page's header: status, title, who and where, and the
     /// right panel's toggle.
     fn chat_header(self) -> impl IntoElement {
+        let split = move || self.workspace.shown_pair().is_some();
         view()
             .h(px(TITLE_BAR))
             .flex_shrink_0()
@@ -443,16 +648,31 @@ impl Workspace {
             .gap(px(8.0))
             .border_b_1()
             .border_b_color(move || theme().border)
+            // Split, the column in front is marked with the brand color.
+            .border_t(px(2.0))
+            .border_t_color(move || {
+                if split() && self.in_front() {
+                    theme().primary
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            })
+            .on_press(move || self.bring_to_front())
             .child(each(
                 move || self.open_conversation_row(),
                 |conversation| conversation.id.clone(),
-                move |conversation, _| self.status_mark(conversation),
+                move |conversation, _| self.workspace.status_mark(conversation),
             ))
             .child(
-                text(move || self.title())
-                    .text_size(px(BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate(),
+                text(move || {
+                    self.open_conversation_row()
+                        .first()
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| t!("会话"))
+                })
+                .text_size(px(BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate(),
             )
             .child(
                 text(move || {
@@ -462,13 +682,17 @@ impl Workspace {
                             let project = c
                                 .project_id
                                 .as_ref()
-                                .map(|id| self.project_name(id))
+                                .map(|id| self.workspace.project_name(id))
                                 .unwrap_or_default();
-                            [self.agent_name(), project, t!(c.status.label())]
-                                .into_iter()
-                                .filter(|part| !part.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" · ")
+                            [
+                                self.workspace.agent_called(&c.agent_id),
+                                project,
+                                t!(c.status.label()),
+                            ]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
                         })
                         .unwrap_or_default()
                 })
@@ -477,16 +701,44 @@ impl Workspace {
                 .truncate()
                 .flex_1(),
             )
-            .child(self.inspector_toggle())
+            .child(when(split, move || {
+                ui::tool(Icon::Close, t!("关闭这一列"), 28.0, move || {
+                    self.workspace.close_side(self.side)
+                })
+            }))
+            .child(self.workspace.inspector_toggle())
+    }
+
+    /// Whether its conversation is the one in front.
+    fn in_front(self) -> bool {
+        let shown = self.conversation.get();
+        matches!(self.workspace.route.get(), Route::Conversation(id) if Some(&id) == shown.as_ref())
+    }
+
+    /// Makes its conversation the one in front, as a press in it does
+    /// when split: the right panel and the title follow.
+    fn bring_to_front(self) {
+        if self.workspace.shown_pair().is_none() {
+            return;
+        }
+        if let Some(id) = self.conversation.get_untracked() {
+            self.workspace.route.set(Route::Conversation(id));
+        }
     }
 
     /// One item of the stream, styled by its kind.
-    fn chat_row(self, item: ReadSignal<ChatItem>) -> AnyElement {
-        let content =
-            move || item.with(|item| ChatContent::try_from(item).ok());
-        let shown = move || content().map(|c| c.shown()).unwrap_or_default();
-        let kind = item.with_untracked(|item| item.kind.clone());
-        match kind.as_str() {
+    fn chat_row(
+        self,
+        kind: &str,
+        content: Memo<Option<ChatContent>>,
+    ) -> AnyElement {
+        let shown = move || {
+            content
+                .with(|c| c.as_ref().map(|c| c.shown()))
+                .unwrap_or_default()
+        };
+        let content = move || content.get();
+        match kind {
             "user_message" => {
                 let images = match content() {
                     Some(ChatContent::UserMessage { images, .. }) => images,
@@ -541,8 +793,8 @@ impl Workspace {
                     })
                     .into_element()
             }
-            "tool_call" => self.tool_row(item).into_element(),
-            "plan" => self.plan_card(item).into_element(),
+            "tool_call" => self.tool_row(content, shown).into_element(),
+            "plan" => self.plan_card(content).into_element(),
             "permission" => {
                 let waiting = move || {
                     matches!(
@@ -638,12 +890,14 @@ impl Workspace {
 
     /// A tool call (Antumi `.chat-tool`): its kind's icon, name and
     /// title on one flat row, with a spinner while it runs.
-    fn tool_row(self, item: ReadSignal<ChatItem>) -> impl IntoElement {
-        let call = move || {
-            item.with(|item| match ChatContent::try_from(item) {
-                Ok(ChatContent::ToolCall(call)) => Some(call),
-                _ => None,
-            })
+    fn tool_row(
+        self,
+        content: impl Fn() -> Option<ChatContent> + Copy + 'static,
+        shown: impl Fn() -> String + Copy + 'static,
+    ) -> impl IntoElement {
+        let call = move || match content() {
+            Some(ChatContent::ToolCall(call)) => Some(call),
+            _ => None,
         };
         let status = move || call().map(|call| call.status).unwrap_or_default();
         let running =
@@ -669,13 +923,7 @@ impl Workspace {
             .gap(px(6.0))
             .rounded(px(4.0))
             .hover(|s| s.bg(token("fill")))
-            .label(move || {
-                SharedString::from(item.with(|item| {
-                    ChatContent::try_from(item)
-                        .map(|c| c.shown())
-                        .unwrap_or_default()
-                }))
-            })
+            .label(move || SharedString::from(shown()))
             .child(
                 view()
                     .text_color(move || match status().as_str() {
@@ -720,12 +968,13 @@ impl Workspace {
 
     /// The agent's plan (Antumi `.chat-todos`): a head with its progress
     /// over one row per step, each with its status mark.
-    fn plan_card(self, item: ReadSignal<ChatItem>) -> impl IntoElement {
-        let entries = move || {
-            item.with(|item| match ChatContent::try_from(item) {
-                Ok(ChatContent::Plan { entries }) => entries,
-                _ => Vec::new(),
-            })
+    fn plan_card(
+        self,
+        content: impl Fn() -> Option<ChatContent> + Copy + 'static,
+    ) -> impl IntoElement {
+        let entries = move || match content() {
+            Some(ChatContent::Plan { entries }) => entries,
+            _ => Vec::new(),
         };
         let done = move || {
             entries().iter().filter(|e| e.status == "completed").count()
@@ -761,7 +1010,11 @@ impl Workspace {
             )
             .child(each(
                 move || entries().into_iter().enumerate().collect::<Vec<_>>(),
-                |(index, entry)| format!("{index}/{}", entry.content),
+                // The status is in the key: a step that moves on is drawn
+                // anew with its new mark.
+                |(index, entry)| {
+                    format!("{index}/{}/{}", entry.status, entry.content)
+                },
                 move |entry, _| {
                     let (index, step) = entry.get_untracked();
                     let status = step.status.clone();
@@ -841,7 +1094,10 @@ impl Workspace {
 
     /// The pending permission request (Antumi `.request-card`): its
     /// question over a numbered list of answers.
-    fn permission_dock(self) -> impl IntoElement {
+    fn permission_dock(
+        self,
+        pending: Memo<Option<PermissionItem>>,
+    ) -> impl IntoElement {
         view()
             .w_full()
             .max_w(px(PAGE_READING))
@@ -859,7 +1115,8 @@ impl Workspace {
                     .shadow_sm()
                     .child(
                         text(move || {
-                            self.pending_permission()
+                            pending
+                                .get()
                                 .map(|request| {
                                     t!(
                                         "需要你确认：%{title}",
@@ -874,7 +1131,8 @@ impl Workspace {
                     )
                     .child(each(
                         move || {
-                            self.pending_permission()
+                            pending
+                                .get()
                                 .map(|request| {
                                     request
                                         .options
@@ -933,7 +1191,10 @@ impl Workspace {
 
     /// The composer (Antumi `.composer`): the input over the pickers and
     /// the send or stop button, in one bordered card.
-    fn composer(self) -> impl IntoElement {
+    fn composer(
+        self,
+        pending: Memo<Option<PermissionItem>>,
+    ) -> impl IntoElement {
         let has_draft = move || {
             self.draft.with(|d| !d.trim().is_empty())
                 || self.images.with(|i| !i.is_empty())
@@ -951,7 +1212,7 @@ impl Workspace {
                     .bg(token("surface"))
                     .border_1()
                     .border_color(move || {
-                        if self.pending_permission().is_some() {
+                        if pending.with(Option::is_some) {
                             token("warning")()
                         } else if self.running() {
                             token("status-running")().opacity(0.4)
@@ -987,6 +1248,8 @@ impl Workspace {
                                 })
                             })
                             .label(t!("消息"))
+                            .element_ref(&self.composer)
+                            .on_focus(move || self.bring_to_front())
                             .on_paste(move |paste: &PasteEvent| self.paste_images(paste))
                             .w_full()
                             .px(px(12.0))
@@ -1065,22 +1328,70 @@ impl Workspace {
                     ),
             )
     }
+}
 
-    /// The open conversation's agent, as the composer names it.
-    fn agent_name(self) -> String {
-        let Some(id) = self.open_id() else {
-            return String::new();
-        };
-        let agent = self.conversations.with(|all| {
-            all.iter()
-                .find(|conversation| conversation.id == id)
-                .map(|c| c.agent_id.clone())
-        });
-        match agent.as_deref() {
-            Some("codex-acp") => "Codex".to_owned(),
-            Some("claude-acp") => "Claude Code".to_owned(),
-            Some(other) => other.to_owned(),
-            None => String::new(),
-        }
+#[cfg(test)]
+mod tests {
+    use helm_protocol::model::{ChatItem, ConversationId};
+
+    use super::ChatLog;
+
+    /// Item `seq` of one conversation, saying `text`.
+    fn item(seq: i64, text: &str) -> ChatItem {
+        ChatItem::builder()
+            .conversation_id(ConversationId("c".to_owned()))
+            .seq(seq)
+            .kind("agent_message".to_owned())
+            .payload(serde_json::json!({ "text": text }))
+            .created_at(0)
+            .build()
+    }
+
+    /// The seqs and texts the log holds, in order.
+    fn held(log: &ChatLog) -> Vec<(i64, String)> {
+        log.rows()
+            .into_iter()
+            .filter_map(|(seq, _)| {
+                let text = log.get(seq)?.payload.get("text")?.as_str()?;
+                Some((seq, text.to_owned()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merge_appends_inserts_and_replaces_by_seq() {
+        let mut log = ChatLog::default();
+        log.merge(item(1, "one"), true);
+        log.merge(item(3, "three"), true);
+        log.merge(item(4, "four"), true);
+        // Inserted in the middle.
+        log.merge(item(2, "two"), true);
+        // Replaced in place, with a new stamp.
+        let before = log.rows();
+        log.merge(item(3, "three!"), true);
+        let after = log.rows();
+        assert_eq!(
+            held(&log),
+            [(1, "one"), (2, "two"), (3, "three!"), (4, "four")]
+                .map(|(seq, text)| (seq, text.to_owned()))
+        );
+        assert_ne!(before.get(2), after.get(2), "the replaced row is stamped");
+        assert_eq!(before.get(1), after.get(1), "the others keep theirs");
+        // Appended.
+        log.merge(item(5, "five"), true);
+        assert_eq!(log.first_seq(), Some(1));
+        assert_eq!(log.rows().len(), 5);
+    }
+
+    #[test]
+    fn a_loaded_page_does_not_replace_held_items() {
+        let mut log = ChatLog::default();
+        log.merge(item(2, "streamed"), true);
+        log.merge(item(1, "old"), false);
+        log.merge(item(2, "stale"), false);
+        assert_eq!(
+            held(&log),
+            [(1, "old"), (2, "streamed")].map(|(s, t)| (s, t.to_owned()))
+        );
     }
 }

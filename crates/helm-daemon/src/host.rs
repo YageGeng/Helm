@@ -29,10 +29,13 @@ const PIPE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const PIPE_STDERR_BYTES: usize = 64 * 1024;
 /// How long a process may ignore SIGTERM before it gets SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long an exited terminal's reader may take to drain before the exit
+/// is reported anyway.
+const PTY_DRAIN_WAIT: Duration = Duration::from_millis(200);
 /// Size of one read from a process.
 const READ_CHUNK: usize = 64 * 1024;
 /// Events a slow client may fall behind before it is disconnected.
-const EVENT_BACKLOG: usize = 4096;
+pub(crate) const EVENT_BACKLOG: usize = 4096;
 
 /// Which output stream a chunk came from.
 #[derive(Clone, Copy)]
@@ -136,6 +139,29 @@ impl HostState {
             process_id: process_id.clone(),
             status,
         });
+    }
+
+    /// Sends SIGKILL to the group `pid` of `process_id` if the process is
+    /// still running a grace period after `gentle`.
+    fn kill_if_running(
+        &self,
+        process_id: &ProcessId,
+        pid: i32,
+        gentle: Signal,
+    ) {
+        let running = self
+            .table()
+            .get(process_id)
+            .is_some_and(|hosted| hosted.exit.is_none());
+        if running {
+            tracing::warn!(
+                "process {} ignored {:?} for {:?}, sending SIGKILL",
+                process_id,
+                gentle,
+                KILL_GRACE
+            );
+            signal_group(pid, Signal::KILL);
+        }
     }
 
     /// Reads one pipe until it closes, recording what it carries.
@@ -352,9 +378,24 @@ impl ProcessHost {
             pair.slave.spawn_command(command).map_err(spawn_failed)?;
         // Only the child may hold the slave, or reads never see its end.
         drop(pair.slave);
-        let mut reader =
-            pair.master.try_clone_reader().map_err(spawn_failed)?;
-        let mut writer = pair.master.take_writer().map_err(spawn_failed)?;
+        let ends = pair
+            .master
+            .try_clone_reader()
+            .and_then(|reader| Ok((reader, pair.master.take_writer()?)));
+        let (mut reader, mut writer) = match ends {
+            Ok(ends) => ends,
+            Err(error) => {
+                // Nothing would ever track the child: do not orphan it.
+                tracing::warn!(
+                    "killing terminal {} whose master failed: {}",
+                    process_id,
+                    error
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(spawn_failed(error));
+            }
+        };
 
         let (input, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         self.state.table().insert(
@@ -386,20 +427,31 @@ impl ProcessHost {
             }
         });
 
+        // Closed (by dropping its sender) once the reader has drained the
+        // terminal.
+        let (drained, reader_done) = std::sync::mpsc::channel::<()>();
         let state = Arc::clone(&self.state);
-        let process_id = process_id.clone();
+        let reader_id = process_id.clone();
         // Terminal reads block, so the reader gets its own thread.
         tokio::task::spawn_blocking(move || {
+            let _drained = drained;
             let mut joiner = Utf8Joiner::default();
             let mut chunk = vec![0u8; READ_CHUNK];
             // A closed terminal reads as EOF or EIO; both end the loop.
             while let Ok(len @ 1..) = reader.read(&mut chunk) {
                 state.record_output(
-                    &process_id,
+                    &reader_id,
                     Stream::Stdout,
                     &joiner.push(chunk.get(..len).unwrap_or_default()),
                 );
             }
+        });
+
+        let state = Arc::clone(&self.state);
+        let process_id = process_id.clone();
+        // The exit is recorded when the child ends, not when the terminal
+        // closes: a background job may hold the terminal open for good.
+        tokio::task::spawn_blocking(move || {
             let status = match child.wait() {
                 // shortcut: portable-pty names the signal but not its
                 // number, so a killed terminal reports neither; parse the
@@ -424,6 +476,16 @@ impl ProcessHost {
                     }
                 }
             };
+            // Give the reader a moment to drain, so the exit usually
+            // follows the last output.
+            if reader_done.recv_timeout(PTY_DRAIN_WAIT)
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                tracing::info!(
+                    "terminal {} still open after its process exited",
+                    process_id
+                );
+            }
             state.record_exit(&process_id, status);
         });
         Ok(())
@@ -514,19 +576,7 @@ impl ProcessHost {
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             tokio::time::sleep(KILL_GRACE).await;
-            let running = state
-                .table()
-                .get(&kill.process_id)
-                .is_some_and(|hosted| hosted.exit.is_none());
-            if running {
-                tracing::warn!(
-                    "process {} ignored {:?} for {:?}, sending SIGKILL",
-                    kill.process_id,
-                    gentle,
-                    KILL_GRACE
-                );
-                signal_group(pid, Signal::KILL);
-            }
+            state.kill_if_running(&kill.process_id, pid, gentle);
         });
         Ok(Ack {})
     }
@@ -541,7 +591,7 @@ impl ProcessHost {
                 .buffer_start(buffer_start)
                 .end_offset(end_offset)
                 .stderr(
-                    hosted.stderr.as_mut().map(|stderr| stderr.snapshot().0),
+                    hosted.stderr.as_ref().map(|stderr| stderr.snapshot().0),
                 )
                 .build())
         })
@@ -579,7 +629,26 @@ impl ProcessHost {
 
     /// Sends SIGTERM to every running process, for daemon shutdown.
     pub fn terminate_all(&self) {
+        self.terminate();
+    }
+
+    /// Sends SIGTERM to every running process, then SIGKILL to those still
+    /// running after the grace period; for daemon shutdown.
+    pub async fn shutdown(&self) {
+        let terminated = self.terminate();
+        if terminated.is_empty() {
+            return;
+        }
+        tokio::time::sleep(KILL_GRACE).await;
+        for (process_id, pid) in &terminated {
+            self.state.kill_if_running(process_id, *pid, Signal::TERM);
+        }
+    }
+
+    /// Sends SIGTERM to every running process and returns those signalled.
+    fn terminate(&self) -> Vec<(ProcessId, i32)> {
         let table = self.state.table();
+        let mut terminated = Vec::new();
         for (process_id, hosted) in table.iter() {
             if let (None, Some(pid)) = (hosted.exit, hosted.pid) {
                 tracing::info!(
@@ -587,8 +656,10 @@ impl ProcessHost {
                     process_id
                 );
                 signal_group(pid, Signal::TERM);
+                terminated.push((process_id.clone(), pid));
             }
         }
+        terminated
     }
 }
 

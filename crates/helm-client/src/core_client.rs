@@ -4,10 +4,6 @@
 //! awaits tokio channels alone, so a UI executor (nsh's `spawn`) can await
 //! it directly.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-
 use futures::{SinkExt, StreamExt};
 use helm_protocol::core::{
     CORE_PROTOCOL_VERSION, ClientKind, CoreEndpoint, CoreMethod, RpcError,
@@ -18,6 +14,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+use crate::calls::Calls;
 
 /// Why a core call failed.
 #[derive(Debug, thiserror::Error)]
@@ -43,26 +41,9 @@ impl From<oneshot::error::RecvError> for CoreClientError {
     }
 }
 
-/// Responses the client still waits for, by request id.
-#[derive(Default)]
-struct Pending(Mutex<HashMap<u64, oneshot::Sender<RpcOutcome>>>);
-
-impl Pending {
-    /// Locks the table; a panic elsewhere must not wedge every call.
-    fn lock(
-        &self,
-    ) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<RpcOutcome>>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
 /// A connection to the core, after `system.hello`.
 pub struct CoreClient {
-    out: mpsc::UnboundedSender<String>,
-    pending: Arc<Pending>,
-    next_id: AtomicU64,
+    calls: Calls<RpcOutcome>,
     core: SystemHelloResult,
 }
 
@@ -95,22 +76,15 @@ impl CoreClient {
                     error
                 );
             })?;
-        let (mut sink, mut stream) = socket.split();
-        let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (sink, mut stream) = socket.split();
         let (notifications, notifications_rx) = mpsc::unbounded_channel();
-        let pending = Arc::new(Pending::default());
-
-        tokio::spawn(async move {
-            while let Some(text) = out_rx.recv().await {
-                if let Err(error) = sink.send(Message::text(text)).await {
-                    tracing::warn!("writing to the core failed: {}", error);
-                    break;
-                }
-            }
-            let _ = sink.close().await;
+        let sink = sink.with(|text: String| {
+            futures::future::ok::<_, tokio_tungstenite::tungstenite::Error>(
+                Message::text(text),
+            )
         });
+        let (calls, replies) = Calls::spawn(sink, "the core");
 
-        let reader_pending = Arc::clone(&pending);
         tokio::spawn(async move {
             while let Some(message) = stream.next().await {
                 let text = match message {
@@ -127,11 +101,8 @@ impl CoreClient {
                 };
                 match serde_json::from_str::<ServerMessage>(text.as_str()) {
                     Ok(ServerMessage::Response(response)) => {
-                        let waiter = response
-                            .id
-                            .and_then(|id| reader_pending.lock().remove(&id));
-                        if let Some(waiter) = waiter {
-                            let _ = waiter.send(response.outcome);
+                        if let Some(id) = response.id {
+                            replies.resolve(id, response.outcome);
                         }
                     }
                     Ok(ServerMessage::Notification(notification)) => {
@@ -147,14 +118,12 @@ impl CoreClient {
                 }
             }
             tracing::info!("core connection closed");
-            // Dropping the waiters fails their calls with `Disconnected`.
-            reader_pending.lock().clear();
+            // Dropping `replies` fails every waiting and later call.
+            drop(replies);
         });
 
         let mut client = Self {
-            out,
-            pending,
-            next_id: AtomicU64::new(1),
+            calls,
             core: SystemHelloResult {
                 version: String::new(),
                 protocol_version: 0,
@@ -183,15 +152,10 @@ impl CoreClient {
         &self,
         params: M,
     ) -> Result<M::Result, CoreClientError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.calls.next_id();
         let text = serde_json::to_string(&RpcRequest::new(id, &params)?)?;
-        let (waiter, response) = oneshot::channel();
-        self.pending.lock().insert(id, waiter);
-        if self.out.send(text).is_err() {
-            self.pending.lock().remove(&id);
-            return Err(CoreClientError::Disconnected);
-        }
-        match response.await? {
+        let response = self.calls.send(id, text).await;
+        match response.ok_or(CoreClientError::Disconnected)? {
             RpcOutcome::Result(value) => Ok(serde_json::from_value(value)?),
             RpcOutcome::Error(error) => {
                 tracing::warn!("core call {} failed: {}", M::NAME, error);

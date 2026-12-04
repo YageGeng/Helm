@@ -8,17 +8,30 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
-use crate::{Workspace, token};
+use crate::chat::ChatPane;
+use crate::token;
 
 /// Side of a thumbnail.
 const THUMB: f32 = 56.0;
+
+/// The id of the next pasted image.
+static NEXT_IMAGE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// An image pasted into the composer, with an id given at paste time so
+/// its thumbnail row stays its own when others are removed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingImage {
+    id: u64,
+    pub(crate) image: ImageInput,
+}
 
 /// What an image shows from: a `data:` URL of a pending image.
 fn data_url(image: &ImageInput) -> String {
     format!("data:{};base64,{}", image.mime_type, image.data)
 }
 
-impl Workspace {
+impl ChatPane {
     /// Takes the images of a paste into the composer, within the limits;
     /// says what was left out.
     pub(crate) fn paste_images(self, paste: &PasteEvent) {
@@ -32,10 +45,14 @@ impl Workspace {
                     skipped += 1;
                     continue;
                 }
-                images.push(ImageInput {
-                    mime_type: file.mime.clone(),
-                    data: base64::engine::general_purpose::STANDARD
-                        .encode(&file.data),
+                images.push(PendingImage {
+                    id: NEXT_IMAGE
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    image: ImageInput {
+                        mime_type: file.mime.clone(),
+                        data: base64::engine::general_purpose::STANDARD
+                            .encode(&file.data),
+                    },
                 });
             }
         });
@@ -57,21 +74,16 @@ impl Workspace {
             .flex_wrap()
             .gap(px(8.0))
             .child(each(
-                move || {
-                    self.images
-                        .get()
-                        .into_iter()
-                        .enumerate()
-                        .collect::<Vec<_>>()
-                },
-                |(index, pending)| format!("{index}/{}", pending.data.len()),
+                move || self.images.get(),
+                |pending| pending.id,
                 move |entry, _| {
-                    let (index, pending) = entry.get_untracked();
+                    let pending = entry.get_untracked();
+                    let id = pending.id;
                     view()
                         .gap(px(2.0))
                         .items_center()
                         .child(
-                            image(ImageSrc::from(data_url(&pending)))
+                            image(ImageSrc::from(data_url(&pending.image)))
                                 .w(px(THUMB))
                                 .h(px(THUMB))
                                 .rounded(px(6.0))
@@ -87,9 +99,7 @@ impl Workspace {
                                 .label(t!("移除图片"))
                                 .on_press(move || {
                                     self.images.update(|images| {
-                                        if index < images.len() {
-                                            images.remove(index);
-                                        }
+                                        images.retain(|held| held.id != id);
                                     });
                                 })
                                 .text_color(token("text-3"))

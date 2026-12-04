@@ -2,126 +2,49 @@
 //! daemon, driven headless (`docs/specs/M3-tasks.md` §5). Needs git and a
 //! shell; no agent.
 
-use std::path::Path;
-use std::process::Command;
+mod common;
+
 use std::time::Duration;
 
-use helm_client::CoreClient;
-use helm_core::CoreServer;
-use helm_daemon::Server;
-use helm_protocol::HelmPaths;
-use helm_protocol::core::{ClientKind, CoreEndpoint};
 use helm_protocol::model::{NewProject, NewTask};
-use helm_store::Store;
-use nsh_core::element::Root;
-use nsh_core::prelude::{Size, px};
-use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
 
 /// How long the shell may take to connect, load or answer.
 const LOAD: Duration = Duration::from_secs(10);
 
-/// Runs `git` in `dir`; the test fails if it fails.
-fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("git runs");
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// The runtime serving the core and daemon; dropped without waiting for
-/// blocking threads, since a shell left open (a failed step) would keep
-/// its PTY reader blocked and the test from ending.
-struct Served(Option<tokio::runtime::Runtime>);
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
 /// Serves a daemon and a core in a fresh home with project `shop` (a git
-/// repository) and one pending task in it.
-fn serve() -> (Served, HelmPaths, std::path::PathBuf) {
-    let runtime = tokio::runtime::Runtime::new().expect("runtime starts");
-    let home = std::env::temp_dir()
-        .join(format!("helm-app-workbench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    let repo = home.join("shop");
-    std::fs::create_dir_all(&repo).expect("repo dir");
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.email", "test@example.invalid"]);
-    git(&repo, &["config", "user.name", "Helm test"]);
-    std::fs::write(repo.join("README.md"), "# shop\n\nHello from shop.\n")
-        .expect("readme");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-q", "-m", "init"]);
-    let paths = HelmPaths::new(home);
-    let core_paths = paths.clone();
-    let project_path = repo.clone();
-    runtime.block_on(async move {
-        let daemon = Server::bind(&core_paths.daemon_socket(), "test")
-            .await
-            .expect("daemon binds");
-        tokio::spawn(daemon.run(std::future::pending()));
-        let server = CoreServer::bind(&core_paths, "test")
-            .await
-            .expect("core binds");
-        let store = Store::open(&core_paths.database())
-            .await
-            .expect("store opens");
-        tokio::spawn(server.run(store, std::future::pending()));
-        let bytes = std::fs::read(core_paths.core_file()).expect("core.json");
-        let endpoint: CoreEndpoint =
-            serde_json::from_slice(&bytes).expect("core.json parses");
-        let (client, _) = CoreClient::connect(&endpoint, ClientKind::Desktop)
-            .await
-            .expect("seed client connects");
+/// repository) and two pending tasks in it, `Tidy` and `Polish`.
+fn serve() -> common::Served {
+    common::serve("workbench", async |client, home| {
+        let repo = home.join("shop");
+        common::git_repo(&repo, "# shop\n\nHello from shop.\n");
         let project = client
             .call(NewProject {
-                path: project_path,
+                path: repo,
                 name: "shop".into(),
                 color: None,
             })
             .await
             .expect("project created");
-        client
-            .call(
-                NewTask::builder()
-                    .project_id(project.id)
-                    .title("Tidy")
-                    .agent_id("codex-acp")
-                    .build(),
-            )
-            .await
-            .expect("task created");
-    });
-    (Served(Some(runtime)), paths, repo)
+        for title in ["Tidy", "Polish"] {
+            client
+                .call(
+                    NewTask::builder()
+                        .project_id(project.id.clone())
+                        .title(title)
+                        .agent_id("codex-acp")
+                        .build(),
+                )
+                .await
+                .expect("task created");
+        }
+    })
 }
 
 #[test]
 fn workbench_tabs_act_in_the_project() {
-    let (_runtime, paths, repo) = serve();
-    // SAFETY: set before the app starts and before any other thread of
-    // this test reads the environment; this file holds one test.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var(helm_protocol::HOME_ENV, paths.home());
-    }
-    let mut app =
-        Headless::start(EngineConfig::new(Root::of::<helm_app::App>()))
-            .expect("app starts headless");
-    app.set_viewport(Size::new(px(1280.0), px(800.0)))
-        .expect("window sized");
+    let served = serve();
+    let repo = served.paths.home().join("shop");
+    let mut app = common::start_app(&served);
     app.wait_for_within("text:shop", LOAD)
         .expect("project loaded");
     app.press("text:/^任务$/ >> nth=0").expect("board opened");
@@ -192,4 +115,23 @@ fn workbench_tabs_act_in_the_project() {
     app.type_text("label:终端", "exit 3\n").expect("exit typed");
     app.wait_for_within("text:终端已退出（3）", LOAD)
         .expect("exit code told");
+
+    // Unsaved edits keep the editor open, and switching to another task
+    // closes it: the edit never reaches that task's folder.
+    app.press("label:面板：文件").expect("files again");
+    app.wait_for_within("label:文件编辑器", LOAD)
+        .expect("README still open");
+    app.type_text("label:文件编辑器", "Unsaved. ")
+        .expect("edited again");
+    app.press("label:返回文件列表").expect("back pressed");
+    app.wait_for_within("text:有未保存的修改，请先保存", LOAD)
+        .expect("unsaved edits kept");
+    app.press("label:返回任务看板").expect("board again");
+    app.press("label:任务：Polish").expect("other task opened");
+    app.wait_for_gone("label:文件编辑器", LOAD)
+        .expect("editor closed");
+    app.wait_for_within("label:文件：README.md", LOAD)
+        .expect("other task's files listed");
+    let kept = std::fs::read_to_string(repo.join("README.md")).expect("readme");
+    assert!(!kept.contains("Unsaved. "), "{kept:?}");
 }

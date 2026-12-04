@@ -79,3 +79,68 @@ impl Language {
         set_locale(Locale::parse(self.tag()));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::Language;
+
+    /// The literal keys of every `t!("...")` in the crate's sources.
+    fn literal_keys() -> Vec<String> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut keys = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("src lists") {
+            let path = entry.expect("an entry").path();
+            // This file only names the macro, in comments and in this test.
+            if path.ends_with("language.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source reads");
+            let source: String = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for (at, _) in source.match_indices("t!(") {
+                // `format!(` ends in `t!(` too: the macro starts a word.
+                let starts_word = source
+                    .get(..at)
+                    .and_then(|before| before.chars().next_back())
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+                let Some(rest) = source.get(at + 3..) else {
+                    continue;
+                };
+                let Some(quoted) = rest.trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                if !starts_word {
+                    continue;
+                }
+                let key: String =
+                    quoted.chars().take_while(|c| *c != '"').collect();
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn every_literal_key_has_both_languages() {
+        for language in [Language::Chinese, Language::English] {
+            let texts: HashMap<String, String> =
+                serde_json::from_str(language.json())
+                    .expect("the locale parses");
+            let missing: Vec<String> = literal_keys()
+                .into_iter()
+                .filter(|key| !texts.contains_key(key))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{} lacks {:?}",
+                language.tag(),
+                missing
+            );
+        }
+    }
+}

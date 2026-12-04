@@ -13,8 +13,11 @@ mod language;
 mod listing;
 mod mentions;
 mod palette;
+mod search;
 mod sending;
 mod settings;
+mod shortcuts;
+mod split;
 mod ui;
 mod workbench;
 
@@ -24,7 +27,7 @@ use std::rc::Rc;
 use helm_client::CoreClient;
 use helm_protocol::core::{ListConversations, ListProjects};
 use helm_protocol::model::{
-    ChatItem, Conversation, ConversationId, ConversationKind, NewConversation,
+    Conversation, ConversationId, ConversationKind, NewConversation,
     NewProject, Project,
 };
 use nsh_base::theme;
@@ -33,6 +36,7 @@ use nsh_core::element::desktop::window as app_window;
 use nsh_core::element::{AdaptiveColor, ImageSrc};
 use nsh_core::prelude::*;
 use nsh_core::t;
+use typed_builder::TypedBuilder;
 
 use crate::chat::PAGE_READING;
 use crate::core_link::CoreLink;
@@ -196,109 +200,110 @@ enum CoreState {
 }
 
 /// The shell's state; every part of the UI reads and writes it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, TypedBuilder)]
 struct Workspace {
+    #[builder(default = signal(Route::default()))]
     route: Signal<Route>,
+    #[builder(default = signal(false))]
     sidebar_collapsed: Signal<bool>,
+    #[builder(default = signal(false))]
     inspector_open: Signal<bool>,
+    #[builder(default = signal(Palette::default()))]
     palette: Signal<Palette>,
+    #[builder(default = signal(Appearance::System))]
     appearance: Signal<Appearance>,
+    #[builder(default = signal(Language::default()))]
     language: Signal<Language>,
+    #[builder(default = signal(CoreState::Connecting))]
     core: Signal<CoreState>,
+    #[builder(default = signal(Vec::new()))]
     projects: Signal<Vec<Project>>,
+    #[builder(default = signal(Vec::new()))]
     conversations: Signal<Vec<Conversation>>,
     /// Conversations whose last turn ended unseen.
+    #[builder(default = signal(HashSet::new()))]
     unread: Signal<HashSet<ConversationId>>,
     /// Now, in Unix milliseconds, advanced each minute for relative times.
+    #[builder(default = signal(listing::now_ms()))]
     now: Signal<i64>,
-    /// The open conversation's chat items, by seq.
-    chat: Signal<Vec<ChatItem>>,
-    /// What the open conversation's agent offers to set.
-    config: Signal<Vec<helm_protocol::model::ConfigOption>>,
-    /// The open conversation's queued messages.
-    queue: Signal<Option<helm_protocol::core::QueueState>>,
-    /// Images pasted into the composer, to send with the draft.
-    images: Signal<Vec<helm_protocol::core::ImageInput>>,
     /// The agents Helm knows, for new conversations.
+    #[builder(default = signal(Vec::new()))]
     agents: Signal<Vec<helm_protocol::core::AgentInfo>>,
     /// The agent menu of "new conversation" is open.
+    #[builder(default = signal(false))]
     agent_menu: Signal<bool>,
-    /// Files matching the `@` word being typed.
-    mentions: Signal<Vec<String>>,
-    /// The send card is open.
-    send_card: Signal<bool>,
-    /// The category whose picker is open.
-    picker: Signal<Option<String>>,
-    /// What the user is writing.
-    draft: Signal<String>,
-    /// Why the last request failed, shown above the composer.
-    notice: Signal<Option<String>>,
+    /// The two chat columns; only the left shows unless split (§6.2).
+    #[builder(default = stored(Vec::new()))]
+    panes: Stored<Vec<chat::ChatPane>>,
+    /// The conversations split side by side, if any.
+    #[builder(default = signal(split::Split::default()))]
+    split: Signal<split::Split>,
+    /// The split put away last, for Ctrl+\ to bring back.
+    #[builder(default = signal(split::Split::default()))]
+    last_split: Signal<split::Split>,
+    /// The Ctrl+K search box.
+    #[builder(default = search::Search::builder().build())]
+    search: search::Search,
     /// Every task, newest first.
+    #[builder(default = signal(Vec::new()))]
     tasks: Signal<Vec<helm_protocol::model::Task>>,
     /// The board shows the cancelled column.
+    #[builder(default = signal(false))]
     show_abandoned: Signal<bool>,
     /// The new-task form is open.
+    #[builder(default = signal(false))]
     task_form_open: Signal<bool>,
     /// What the new-task form holds.
+    #[builder(default = signal(board::TaskDraft::builder().build()))]
     task_draft: Signal<board::TaskDraft>,
     /// The inspected task's changed files.
+    #[builder(default = signal(None))]
     changes: Signal<Option<helm_protocol::core::TaskChanges>>,
     /// The diff open in the right panel.
+    #[builder(default = signal(None))]
     file_diff: Signal<Option<helm_protocol::core::FileDiff>>,
     /// The right panel's file, terminal and Git tabs.
+    #[builder(default = workbench::Bench::builder().build())]
     bench: workbench::Bench,
     /// Why the right panel has no changes to show.
+    #[builder(default = signal(None))]
     inspector_note: Signal<Option<String>>,
     /// Why the last task action failed, or what it did.
+    #[builder(default = signal(None))]
     task_notice: Signal<Option<String>>,
     /// The app's owner: tasks run under it, so a request outlives the
     /// button that started it.
+    #[builder(default = Owner::current())]
     owner: Owner,
     /// The connected client, once there is one.
+    #[builder(default = stored(None))]
     client: Stored<Option<Rc<CoreClient>>>,
     /// The runtime the connection runs on, kept for the app's life.
+    #[builder(default = stored(None))]
     link: Stored<Option<CoreLink>>,
 }
 
 impl Workspace {
-    /// A shell showing the overview, not yet connected.
-    fn new() -> Self {
-        Self {
-            route: signal(Route::default()),
-            sidebar_collapsed: signal(false),
-            inspector_open: signal(false),
-            palette: signal(Palette::default()),
-            appearance: signal(Appearance::System),
-            language: signal(Language::default()),
-            core: signal(CoreState::Connecting),
-            projects: signal(Vec::new()),
-            conversations: signal(Vec::new()),
-            unread: signal(HashSet::new()),
-            now: signal(listing::now_ms()),
-            chat: signal(Vec::new()),
-            draft: signal(String::new()),
-            config: signal(Vec::new()),
-            picker: signal(None),
-            queue: signal(None),
-            send_card: signal(false),
-            mentions: signal(Vec::new()),
-            agents: signal(Vec::new()),
-            agent_menu: signal(false),
-            images: signal(Vec::new()),
-            notice: signal(None),
-            tasks: signal(Vec::new()),
-            show_abandoned: signal(false),
-            task_form_open: signal(false),
-            task_draft: signal(board::TaskDraft::builder().build()),
-            task_notice: signal(None),
-            changes: signal(None),
-            file_diff: signal(None),
-            inspector_note: signal(None),
-            bench: workbench::Bench::builder().build(),
-            owner: Owner::current(),
-            client: stored(None),
-            link: stored(None),
-        }
+    /// A shell with its two chat columns.
+    fn with_panes() -> Self {
+        let workspace = Self::builder().build();
+        let panes = [chat::Side::Left, chat::Side::Right]
+            .map(|side| {
+                chat::ChatPane::builder()
+                    .workspace(workspace)
+                    .side(side)
+                    .build()
+            })
+            .to_vec();
+        workspace.panes.replace(panes);
+        workspace
+    }
+
+    /// The chat column on `side`.
+    pub(crate) fn pane(self, side: chat::Side) -> chat::ChatPane {
+        self.panes
+            .with(|panes| panes.get(side as usize).copied())
+            .expect("with_panes fills both columns before any view is built")
     }
 
     /// Connects to the core (starting it if needed) in the background,
@@ -346,6 +351,32 @@ impl Workspace {
         self.client.with(|slot| slot.clone())
     }
 
+    /// Sends `request` to the core; a refusal is logged and written to
+    /// `notice`, a success goes to `done`.
+    fn request<M>(
+        self,
+        request: M,
+        notice: Signal<Option<String>>,
+        done: impl FnOnce(Self, M::Result) + 'static,
+    ) where
+        M: helm_protocol::core::CoreMethod + 'static,
+        M::Result: 'static,
+    {
+        self.task(async move {
+            let Some(client) = self.client() else {
+                tracing::warn!("{} before the core connected", M::NAME);
+                return;
+            };
+            match client.call(request).await {
+                Ok(result) => done(self, result),
+                Err(error) => {
+                    tracing::warn!("{} failed: {}", M::NAME, error);
+                    notice.set(Some(Self::shown_error(error)));
+                }
+            }
+        });
+    }
+
     /// Reloads projects and the conversations of each, plus those of no
     /// project.
     async fn refresh(self) {
@@ -375,7 +406,18 @@ impl Workspace {
             conversations.len()
         );
         self.projects.set(projects);
-        self.conversations.set(conversations);
+        // A notification may have landed while the list was loading: keep
+        // the held entry wherever it is newer than the listed one.
+        self.conversations.update(|held| {
+            for listed in &mut conversations {
+                if let Some(newer) = held.iter().find(|c| {
+                    c.id == listed.id && c.updated_at > listed.updated_at
+                }) {
+                    *listed = newer.clone();
+                }
+            }
+            *held = conversations;
+        });
     }
 
     /// Asks for project folders and adds each, named after its folder.
@@ -484,6 +526,31 @@ impl Workspace {
                     ),
             )
             .child(self.status_bar())
+            .child(when(
+                move || self.search.open.get(),
+                move || self.search_dialog(),
+            ))
+    }
+
+    /// The conversation page: one column, or two side by side (§6.2).
+    fn chat_columns(self) -> impl IntoElement {
+        let split = move || self.shown_pair().is_some();
+        view().flex_1().child(
+            when(split, move || {
+                h_resizable()
+                    .flex_1()
+                    .handle_class("w-px bg-border")
+                    .child(
+                        resizable_panel()
+                            .child(self.pane(chat::Side::Left).chat_page()),
+                    )
+                    .child(
+                        resizable_panel()
+                            .child(self.pane(chat::Side::Right).chat_page()),
+                    )
+            })
+            .otherwise(move || self.pane(chat::Side::Left).chat_page()),
+        )
     }
 
     /// The right panel's toggle, for the headers of pages that have one.
@@ -567,6 +634,16 @@ impl Workspace {
                         t!("切换侧栏"),
                         24.0,
                         move || self.sidebar_collapsed.set(true),
+                    ))
+                    .child(view().flex_1())
+                    .child(ui::tool(
+                        Icon::Search,
+                        t!(
+                            "搜索 · %{keys}",
+                            keys = shortcuts::Action::Search.hint()
+                        ),
+                        24.0,
+                        move || self.open_search(),
                     )),
             )
             .child(
@@ -722,9 +799,14 @@ impl Workspace {
         conversation: ReadSignal<Conversation>,
     ) -> impl IntoElement {
         let id = conversation.with_untracked(|c| c.id.clone());
+        let beside = id.clone();
+        let splittable = conversation.with_untracked(|c| {
+            c.kind == helm_protocol::model::ConversationKind::Chat
+        });
         let selected = Route::Conversation(id.clone());
         let filled = selected.clone();
         view()
+            .group()
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(6.0))
@@ -768,10 +850,26 @@ impl Workspace {
                     ),
             )
             .child(
-                text(move || self.ago(conversation))
-                    .pt(px(1.0))
-                    .text_size(px(SMALL))
-                    .text_color(token("text-3")),
+                view()
+                    .items_end()
+                    .gap(px(2.0))
+                    .child(
+                        text(move || self.ago(conversation))
+                            .pt(px(1.0))
+                            .text_size(px(SMALL))
+                            .text_color(token("text-3")),
+                    )
+                    .child(when(splittable, move || {
+                        let beside = beside.clone();
+                        let title =
+                            conversation.with_untracked(|c| c.title.clone());
+                        let label = t!("在旁边打开：%{title}", title = title);
+                        ui::tool(Icon::Inspector, label, 20.0, move || {
+                            self.open_beside(beside.clone())
+                        })
+                        .opacity(0.0)
+                        .group_hover(|s| s.opacity(1.0))
+                    })),
             )
     }
 
@@ -835,7 +933,7 @@ impl Workspace {
             .bg(token("surface"))
             .child(when(
                 showing(|route| matches!(route, Route::Conversation(_))),
-                move || self.chat_page(),
+                move || self.chat_columns(),
             ))
             .child(when(
                 showing(|route| matches!(route, Route::Tasks)),
@@ -951,16 +1049,19 @@ impl Workspace {
 /// The application's root: the main window with the shell inside.
 #[component]
 pub fn App() -> impl IntoElement {
-    let workspace = Workspace::new();
+    let workspace = Workspace::with_panes();
     // `cargo run` applies no `nsh.json` theme, so set the palette here.
     workspace.palette.get_untracked().apply();
     Language::install();
     workspace.language.get_untracked().apply();
     workspace.connect();
     workspace.watch();
-    workspace.watch_mentions();
+    workspace.pane(chat::Side::Left).watch_mentions();
+    workspace.pane(chat::Side::Right).watch_mentions();
     workspace.watch_inspector();
     workspace.watch_workbench();
+    workspace.watch_board();
+    workspace.bind_shortcuts();
     // Every terminal below runs on libghostty instead of nsh's emulator.
     #[cfg(target_os = "linux")]
     provide_context(helm_terminal::GhosttyEmulator::factory());

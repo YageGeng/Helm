@@ -3,7 +3,7 @@
 //! §2.3–2.5).
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, Plan, RequestPermissionRequest, SessionUpdate,
@@ -39,11 +39,19 @@ impl TextKind {
     }
 }
 
-/// The text item chunks are being appended to.
+/// Least time between two stored and told updates of a growing text.
+pub(super) const TEXT_FLUSH: Duration = Duration::from_millis(150);
+
+/// The text item chunks are being appended to. Chunks gather here and
+/// reach the store and clients at most every [`TEXT_FLUSH`].
 struct OpenText {
     kind: TextKind,
     seq: i64,
     text: String,
+    /// Chunks came since the item was last stored.
+    dirty: bool,
+    /// When the item was last stored.
+    flushed: Instant,
 }
 
 /// A permission request waiting for the user.
@@ -299,6 +307,35 @@ impl Recorder {
         }
     }
 
+    /// Stores and tells the open text of `turn` if chunks came since.
+    async fn flush_text(&self, turn: &mut Turn) {
+        if let Some(open) = turn.open_text.as_mut()
+            && open.dirty
+        {
+            open.dirty = false;
+            open.flushed = Instant::now();
+            let (seq, content) =
+                (open.seq, open.kind.content(open.text.clone()));
+            self.replace(seq, content).await;
+        }
+    }
+
+    /// Flushes, then closes the open text of `turn`: what comes next is a
+    /// new item after it.
+    async fn close_text(&self, turn: &mut Turn) {
+        self.flush_text(turn).await;
+        turn.open_text = None;
+    }
+
+    /// Stores and tells the running turn's held chunks; the session calls
+    /// it every [`TEXT_FLUSH`] so the last chunks are not held.
+    pub(crate) async fn flush(&self) {
+        let mut state = self.state.lock().await;
+        if let Some(turn) = state.turn.as_mut() {
+            self.flush_text(turn).await;
+        }
+    }
+
     /// Records the conversation's status and tells clients.
     pub(crate) async fn set_status(&self, status: ConversationStatus) {
         let updated = async {
@@ -345,8 +382,16 @@ impl Recorder {
         }
         let id = uuid::Uuid::new_v4().to_string();
         tracing::info!("turn {} of {} starts", id, self.conversation_id);
-        self.append(&id, ChatContent::UserMessage { text, images })
-            .await;
+        if self
+            .append(&id, ChatContent::UserMessage { text, images })
+            .await
+            .is_none()
+        {
+            return Err(RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                "cannot record the message",
+            ));
+        }
         state.turn = Some(Turn {
             id: id.clone(),
             started: Instant::now(),
@@ -417,17 +462,25 @@ impl Recorder {
             match turn.open_text.as_mut() {
                 Some(open) if open.kind == kind => {
                     open.text.push_str(&chunk.text);
-                    let (seq, content) =
-                        (open.seq, kind.content(open.text.clone()));
-                    self.replace(seq, content).await;
+                    open.dirty = true;
+                    if open.flushed.elapsed() >= TEXT_FLUSH {
+                        self.flush_text(turn).await;
+                    }
                 }
                 _ => {
+                    self.close_text(turn).await;
                     let text = chunk.text.clone();
                     let turn_id = turn.id.clone();
                     if let Some(seq) =
                         self.append(&turn_id, kind.content(text.clone())).await
                     {
-                        turn.open_text = Some(OpenText { kind, seq, text });
+                        turn.open_text = Some(OpenText {
+                            kind,
+                            seq,
+                            text,
+                            dirty: false,
+                            flushed: Instant::now(),
+                        });
                     }
                 }
             }
@@ -435,7 +488,7 @@ impl Recorder {
         }
         match update {
             SessionUpdate::ToolCall(call) => {
-                turn.open_text = None;
+                self.close_text(turn).await;
                 let item = call.normalize();
                 let turn_id = turn.id.clone();
                 if let Some(seq) = self
@@ -458,7 +511,7 @@ impl Recorder {
                     self.replace(seq, content).await;
                 } else {
                     // An update for a call we never saw starts it.
-                    turn.open_text = None;
+                    self.close_text(turn).await;
                     let mut item = ToolCallItem::builder()
                         .tool_call_id(id.clone())
                         .title("")
@@ -483,7 +536,7 @@ impl Recorder {
                 match turn.plan_seq {
                     Some(seq) => self.replace(seq, content).await,
                     None => {
-                        turn.open_text = None;
+                        self.close_text(turn).await;
                         let turn_id = turn.id.clone();
                         turn.plan_seq = self.append(&turn_id, content).await;
                     }
@@ -509,7 +562,7 @@ impl Recorder {
             let _ = answer.send(None);
             return answered;
         };
-        turn.open_text = None;
+        self.close_text(turn).await;
         let call_id = request.tool_call.tool_call_id.to_string();
         let title = request
             .tool_call
@@ -544,17 +597,18 @@ impl Recorder {
             item.request_id,
             call_id
         );
-        if let Some(seq) = self
+        let Some(seq) = self
             .append(&turn_id, ChatContent::Permission(item.clone()))
             .await
-        {
-            state.permissions.insert(
-                item.request_id.clone(),
-                PendingPermission { seq, item, answer },
-            );
-        } else {
+        else {
+            // Unrecorded, the user could never answer it: cancel it.
             let _ = answer.send(None);
-        }
+            return answered;
+        };
+        state.permissions.insert(
+            item.request_id.clone(),
+            PendingPermission { seq, item, answer },
+        );
         drop(state);
         self.set_status(ConversationStatus::Waiting).await;
         answered
@@ -652,7 +706,9 @@ impl Recorder {
         result: Result<AcpStopReason, String>,
     ) -> Option<StopReason> {
         let mut state = self.state.lock().await;
-        let turn = state.turn.take()?;
+        let mut turn = state.turn.take()?;
+        // Its text is stored before the turn's end.
+        self.flush_text(&mut turn).await;
         let pending: Vec<_> = state
             .permissions
             .drain()
@@ -663,7 +719,8 @@ impl Recorder {
             self.settle(request, None).await;
         }
         let (stop_reason, error) = match result {
-            Ok(_) if turn.cancelled => (StopReason::Cancelled, None),
+            // A stopped agent fails the prompt of a turn the user cancelled.
+            _ if turn.cancelled => (StopReason::Cancelled, None),
             Ok(AcpStopReason::MaxTokens) => (StopReason::MaxTokens, None),
             Ok(AcpStopReason::MaxTurnRequests) => {
                 (StopReason::MaxTurnRequests, None)
@@ -708,5 +765,176 @@ impl Recorder {
         } else {
             self.set_status(ConversationStatus::Failed).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind,
+        RequestPermissionRequest, SessionUpdate, StopReason as AcpStopReason,
+        TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use helm_protocol::core::{CoreEvent, RpcError};
+    use helm_protocol::model::{
+        ConversationKind, ConversationStatus, NewConversation,
+    };
+    use helm_store::Store;
+    use tokio::sync::broadcast;
+
+    use super::Recorder;
+
+    /// A recorder of a fresh conversation in a store named after the test,
+    /// with the store and a receiver of what clients are told.
+    async fn recorder(
+        name: &str,
+    ) -> (Recorder, Store, broadcast::Receiver<CoreEvent>) {
+        let dir = std::env::temp_dir()
+            .join(format!("helm-recorder-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("store dir");
+        let store = Store::open(&dir.join("helm.db")).await.expect("store");
+        let conversation = store
+            .create_conversation(
+                NewConversation::builder()
+                    .kind(ConversationKind::Chat)
+                    .agent_id("codex-acp")
+                    .build(),
+            )
+            .await
+            .expect("conversation");
+        let (events, told) = broadcast::channel(64);
+        let recorder = Recorder::new(conversation.id, store.clone(), events);
+        (recorder, store, told)
+    }
+
+    /// An agent message chunk of `text`.
+    fn chunk(text: &str) -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new(text),
+        )))
+    }
+
+    /// The conversation's status in the store.
+    async fn status(recorder: &Recorder, store: &Store) -> ConversationStatus {
+        store
+            .conversation(&recorder.conversation_id)
+            .await
+            .expect("read")
+            .expect("exists")
+            .status
+    }
+
+    /// How many chat item events clients were told so far.
+    fn items_told(told: &mut broadcast::Receiver<CoreEvent>) -> usize {
+        std::iter::from_fn(|| told.try_recv().ok())
+            .filter(|event| matches!(event, CoreEvent::ChatItem(_)))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn streamed_text_is_batched_and_stored_whole_before_the_end() {
+        let (recorder, store, mut told) = recorder("stream").await;
+        recorder
+            .begin_turn("hi".into(), Vec::new())
+            .await
+            .expect("turn");
+        let busy = recorder.begin_turn("again".into(), Vec::new()).await;
+        assert!(busy.is_err_and(|e| e.code == RpcError::CONVERSATION_BUSY));
+        assert_eq!(
+            status(&recorder, &store).await,
+            ConversationStatus::Running
+        );
+        recorder.update(chunk("Hel")).await;
+        recorder.update(chunk("lo")).await;
+        assert_eq!(items_told(&mut told), 2, "the message and first chunk");
+
+        recorder.end_turn(Ok(AcpStopReason::EndTurn)).await;
+        let items = store
+            .chat_items_after(&recorder.conversation_id, 0, 10)
+            .await
+            .expect("items");
+        let kinds: Vec<_> =
+            items.iter().map(|item| item.kind.as_str()).collect();
+        assert_eq!(kinds, ["user_message", "agent_message", "turn_end"]);
+        let text = items
+            .get(1)
+            .and_then(|item| item.payload.get("text"))
+            .and_then(|text| text.as_str());
+        assert_eq!(text, Some("Hello"));
+        assert_eq!(items_told(&mut told), 2, "the whole text, then the end");
+        assert_eq!(status(&recorder, &store).await, ConversationStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn the_timer_flush_sends_held_chunks() {
+        let (recorder, store, mut told) = recorder("flush").await;
+        recorder
+            .begin_turn("hi".into(), Vec::new())
+            .await
+            .expect("turn");
+        recorder.update(chunk("a")).await;
+        recorder.update(chunk("b")).await;
+        let _ = items_told(&mut told);
+        recorder.flush().await;
+        assert_eq!(items_told(&mut told), 1);
+        recorder.flush().await;
+        assert_eq!(items_told(&mut told), 0, "nothing new to send");
+        let items = store
+            .chat_items_after(&recorder.conversation_id, 1, 10)
+            .await
+            .expect("items");
+        let text = items
+            .first()
+            .and_then(|item| item.payload.get("text"))
+            .and_then(|text| text.as_str());
+        assert_eq!(text, Some("ab"));
+    }
+
+    #[tokio::test]
+    async fn a_permission_waits_for_its_answer() {
+        let (recorder, store, mut told) = recorder("permission").await;
+        recorder
+            .begin_turn("hi".into(), Vec::new())
+            .await
+            .expect("turn");
+        let request = RequestPermissionRequest::new(
+            "session",
+            ToolCallUpdate::new("call-1", ToolCallUpdateFields::default()),
+            vec![PermissionOption::new(
+                "yes",
+                "Allow",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let answered = recorder.ask(&request).await;
+        assert_eq!(
+            status(&recorder, &store).await,
+            ConversationStatus::Waiting
+        );
+        let request_id = std::iter::from_fn(|| told.try_recv().ok())
+            .find_map(|event| match event {
+                CoreEvent::ChatItem(item) if item.kind == "permission" => item
+                    .payload
+                    .get("request_id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .expect("the permission was told");
+
+        let wrong = recorder.answer(&request_id, Some("no".into())).await;
+        assert!(wrong.is_err_and(|e| e.code == RpcError::INVALID_PARAMS));
+        recorder
+            .answer(&request_id, Some("yes".into()))
+            .await
+            .expect("answered");
+        assert_eq!(answered.await.expect("sent"), Some("yes".to_owned()));
+        assert_eq!(
+            status(&recorder, &store).await,
+            ConversationStatus::Running
+        );
+        let again = recorder.answer(&request_id, None).await;
+        assert!(again.is_err_and(|e| e.code == RpcError::NOT_FOUND));
     }
 }

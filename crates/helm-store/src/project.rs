@@ -1,7 +1,5 @@
 //! Projects: the folders conversations and tasks work in.
 
-use sqlx::types::Json;
-
 use crate::{Store, StoreError, logged, now_ms};
 use helm_protocol::model::{NewProject, Project, ProjectId};
 
@@ -61,45 +59,5 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await,
         )
-    }
-
-    /// Replaces a project's settings.
-    pub async fn set_project_settings(
-        &self,
-        id: &ProjectId,
-        settings: &serde_json::Value,
-    ) -> Result<(), StoreError> {
-        let result = logged(
-            "updating project settings",
-            sqlx::query(
-                "UPDATE projects SET settings = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(Json(settings))
-            .bind(now_ms())
-            .bind(id)
-            .execute(&self.pool)
-            .await,
-        )?;
-        if result.rows_affected() == 0 {
-            tracing::warn!("project {} not found for a settings update", id);
-            return Err(StoreError::NotFound(format!("project {id}")));
-        }
-        Ok(())
-    }
-
-    /// Removes a project with its conversations and their chat items.
-    pub async fn delete_project(
-        &self,
-        id: &ProjectId,
-    ) -> Result<(), StoreError> {
-        logged(
-            "deleting a project",
-            sqlx::query("DELETE FROM projects WHERE id = ?")
-                .bind(id)
-                .execute(&self.pool)
-                .await,
-        )?;
-        tracing::info!("deleted project {}", id);
-        Ok(())
     }
 }

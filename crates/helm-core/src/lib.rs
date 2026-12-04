@@ -68,27 +68,42 @@ pub struct CoreServer {
     endpoint_file: PathBuf,
     token: String,
     version: String,
+    /// Held locked while the core lives, so only one core serves.
+    _lock: std::fs::File,
 }
 
 impl CoreServer {
     /// Listens on a free port of 127.0.0.1 and writes `core.json` (mode
-    /// 0600). Fails with [`CoreError::AlreadyRunning`] when the core named
-    /// by an existing `core.json` still answers.
+    /// 0600). Fails with [`CoreError::AlreadyRunning`] when another core
+    /// holds `core.lock` (its port is 0 while that core is still starting)
+    /// or the core named by an existing `core.json` still answers.
     pub async fn bind(
         paths: &HelmPaths,
         version: impl Into<String>,
     ) -> Result<Self, CoreError> {
         let endpoint_file = paths.core_file();
-        if let Some(port) = Self::running_core(&endpoint_file).await {
-            tracing::info!("core already serving on port {}", port);
-            return Err(CoreError::AlreadyRunning(port));
-        }
         std::fs::create_dir_all(paths.home())?;
         // The database and endpoint are the user's alone.
         std::fs::set_permissions(
             paths.home(),
             std::fs::Permissions::from_mode(0o700),
         )?;
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(paths.home().join("core.lock"))?;
+        // An flock, released by the kernel however the core ends.
+        if lock.try_lock().is_err() {
+            let port = Self::running_core(&endpoint_file).await.unwrap_or(0);
+            tracing::info!("another core holds the lock, port {}", port);
+            return Err(CoreError::AlreadyRunning(port));
+        }
+        if let Some(port) = Self::running_core(&endpoint_file).await {
+            tracing::info!("core already serving on port {}", port);
+            return Err(CoreError::AlreadyRunning(port));
+        }
 
         let mut token = [0u8; TOKEN_BYTES];
         getrandom::fill(&mut token).map_err(CoreError::Random)?;
@@ -132,6 +147,7 @@ impl CoreServer {
             endpoint_file,
             token,
             version: version.into(),
+            _lock: lock,
         })
     }
 

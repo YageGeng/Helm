@@ -7,8 +7,10 @@ use helm_client::{ClientError, DaemonClient};
 use helm_daemon::{ServeError, Server};
 use helm_protocol::daemon::{
     Attach, DaemonErrorCode, DaemonEvent, ExitStatus, Io, Kill, Launch, List,
-    ProcessId, Release, Spawn, Write,
+    MAX_LINE_BYTES, Outcome, ProcessId, Release, ReplyLine, Spawn, Write,
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 /// Longest any single wait in these tests may take.
@@ -264,4 +266,66 @@ async fn second_daemon_yields_and_stale_socket_is_replaced() {
     assert!(socket.exists());
     let server = Server::bind(&socket, "test").await.unwrap();
     drop(server);
+}
+
+#[tokio::test]
+async fn pty_exit_is_reported_while_a_background_job_holds_the_terminal() {
+    let daemon = TestDaemon::start("pty-background").await;
+    let (client, mut events) = daemon.client().await;
+    // The background job ignores the hangup, so it keeps the terminal open
+    // after the shell exits.
+    let process_id = client
+        .call(shell(
+            "trap '' HUP; sleep 30 & echo \"job $!\"; exit 3",
+            Io::Pty { cols: 80, rows: 24 },
+        ))
+        .await
+        .unwrap()
+        .process_id;
+
+    let (text, status) = output_until_exit(&mut events, &process_id).await;
+    assert_eq!(status.code, Some(3));
+    client
+        .call(Release {
+            process_id: process_id.clone(),
+        })
+        .await
+        .unwrap();
+    // Clean up the job the test left behind.
+    if let Some(pid) = text.trim().strip_prefix("job ") {
+        let _ = std::process::Command::new("kill").arg(pid).status();
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_json_is_answered_and_an_overlong_line_drops_the_client() {
+    let daemon = TestDaemon::start("bad-lines").await;
+    let stream = UnixStream::connect(&daemon.socket).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+
+    write
+        .write_all(b"{\"id\": 7, \"method\": 1}\n")
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .expect("timed out waiting for a reply")
+        .unwrap()
+        .expect("connection closed");
+    let reply: ReplyLine = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply.id, 7);
+    assert!(matches!(
+        reply.outcome,
+        Outcome::Error(error) if error.code == DaemonErrorCode::InvalidRequest
+    ));
+
+    // The daemon may hang up before taking all of it.
+    let _ = write.write_all(&vec![b'x'; MAX_LINE_BYTES + 1]).await;
+    let end = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .expect("timed out waiting for the daemon to hang up");
+    assert!(matches!(end, Ok(None) | Err(_)), "got {end:?}");
+    daemon.stop().await;
 }

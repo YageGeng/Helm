@@ -136,6 +136,13 @@ impl Tasks {
         &self,
         update: UpdateTask,
     ) -> Result<Task, RpcError> {
+        if update
+            .title
+            .as_deref()
+            .is_some_and(|title| title.trim().is_empty())
+        {
+            return Err(refused("任务需要标题"));
+        }
         let task = self.store.existing_task(&update.id).await?;
         if update.agent_id.is_some() && task.status != TaskStatus::Pending {
             return Err(refused("任务开始后不能更换 agent"));
@@ -149,6 +156,11 @@ impl Tasks {
 
     /// `task.delete`: the worktree and conversation stay.
     pub(crate) async fn delete(&self, id: TaskId) -> Result<(), RpcError> {
+        // A dependent could never start once its dependency is gone.
+        if self.store.task_has_dependents(&id).await? {
+            tracing::info!("refused deleting task {}: others depend on it", id);
+            return Err(refused("有其他任务依赖这个任务，不能删除"));
+        }
         self.store.delete_task(&id).await?;
         let _ = self.events.send(CoreEvent::TaskDeleted(TaskRef { id }));
         Ok(())
@@ -176,7 +188,15 @@ impl Tasks {
             return Err(refused("当前状态不能这样移动"));
         }
         let task = self.store.set_task_status(&id, status).await?;
+        self.stop_agent(&task).await;
         Ok(self.changed(task))
+    }
+
+    /// Stops the agent of a task that is over, if one runs.
+    async fn stop_agent(&self, task: &Task) {
+        if let Some(conversation_id) = &task.conversation_id {
+            self.sessions.stop(conversation_id).await;
+        }
     }
 
     /// Whether the task's conversation is in a turn.
@@ -220,6 +240,7 @@ impl Tasks {
             .store
             .set_task_status(&id, TaskStatus::Abandoned)
             .await?;
+        self.stop_agent(&task).await;
         Ok(self.changed(task))
     }
 
@@ -293,12 +314,13 @@ impl Tasks {
             &project.path,
         );
         let repo_path = project.path.clone();
+        if !blocking(move || Ok(Repo::new(&repo_path).is_repo())).await? {
+            return Err(refused("项目不是 git 仓库"));
+        }
+        let repo_path = project.path.clone();
         let (worktree, branch) = (plan.path.clone(), plan.branch.clone());
         let commit = blocking(move || {
             let repo = Repo::new(&repo_path);
-            if !repo.is_repo() {
-                return Err("项目不是 git 仓库".to_owned());
-            }
             let commit = repo.base_commit()?;
             if let Some(parent) = plan.path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
@@ -308,37 +330,47 @@ impl Tasks {
             repo.add_worktree(&plan.path, &plan.branch, &commit)?;
             Ok(commit)
         })
-        .await
-        .map_err(|error| {
-            if error.message == "项目不是 git 仓库" {
-                refused(error.message)
-            } else {
-                error
-            }
-        })?;
+        .await?;
 
-        let conversation = self
+        let started = self
             .store
-            .create_conversation(
+            .start_task(
+                &id,
                 NewConversation::builder()
                     .kind(ConversationKind::Task)
                     .project_id(task.project_id.clone())
                     .agent_id(task.agent_id.clone())
                     .title(task.title.clone())
                     .build(),
-            )
-            .await?;
-        self.store
-            .set_conversation_worktree(
-                &conversation.id,
-                Some(&worktree.to_string_lossy()),
+                &worktree.to_string_lossy(),
                 &branch,
+                &commit,
             )
-            .await?;
-        let task = self
-            .store
-            .start_task(&id, &conversation.id, &commit)
-            .await?;
+            .await;
+        let (task, conversation) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // Undo the worktree so a retry can check the branch out.
+                tracing::warn!(
+                    "recording the start of task {} failed, removing {}",
+                    id,
+                    worktree.display()
+                );
+                let (repo_path, path) = (project.path.clone(), worktree);
+                if let Err(undo) = blocking(move || {
+                    Repo::new(&repo_path).remove_worktree(&path)
+                })
+                .await
+                {
+                    tracing::error!(
+                        "removing the worktree of task {} failed: {}",
+                        id,
+                        undo.message
+                    );
+                }
+                return Err(error.into());
+            }
+        };
         tracing::info!(
             "task {} started in {} on {}",
             id,
@@ -593,6 +625,7 @@ impl Tasks {
         if self.busy(&task).await? {
             return Err(refused("agent 还在工作，不能清理"));
         }
+        self.stop_agent(&task).await;
         let Some((worktree, branch)) = self.worktree(&task).await? else {
             return Err(refused("这个任务没有 worktree"));
         };

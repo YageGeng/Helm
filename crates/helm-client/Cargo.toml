@@ -23,3 +23,7 @@ serde_json = { workspace = true }
 # Errors and logging
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# Async runtime
+tokio = { workspace = true, features = ["time"] }

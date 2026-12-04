@@ -18,7 +18,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Agent, Client};
 use helm_agents::{DaemonLines, find_adapter};
 use helm_protocol::core::{Ack, Delivery, RpcError, TurnStarted};
-use helm_protocol::daemon::{Attach, Io, List, ProcessId, Spawn};
+use helm_protocol::daemon::{Io, List, ProcessId, Spawn};
 use helm_protocol::model::{
     ConfigOption, Conversation, ConversationId, StopReason,
 };
@@ -28,7 +28,7 @@ use super::attachment::Attachment;
 use super::config::{ConfigRoute, SessionConfig};
 use super::daemon::DaemonLink;
 use super::queue::{Outgoing, Queue};
-use super::recorder::Recorder;
+use super::recorder::{Recorder, TEXT_FLUSH};
 use super::{SessionCommand, Sessions};
 
 /// The agent process a session talks to.
@@ -80,6 +80,8 @@ impl AgentSession {
         let error = match self.serve(&mut commands).await {
             // The core is stopping; the next one picks the agent up.
             Ok(()) => {
+                // Keep the text a running turn streamed so far.
+                self.recorder.flush().await;
                 tracing::info!("session of {} stopped", self.conversation_id);
                 return;
             }
@@ -211,17 +213,8 @@ impl AgentSession {
                 info.owner.as_deref() == Some(&owner) && info.exit.is_none()
             });
         if let Some(info) = running {
-            // Route first, from nowhere, so nothing after the attach is
-            // missed; then start at the attach's end.
-            let (output, exited) =
-                daemon.route(info.process_id.clone(), u64::MAX);
-            let attached = client
-                .call(Attach {
-                    process_id: info.process_id.clone(),
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            daemon.start_at(&info.process_id, attached.end_offset);
+            // What it printed before belongs to an earlier connection.
+            let (_, output, exited) = daemon.attach(&info.process_id).await?;
             tracing::info!(
                 "reattached {} to agent process {}",
                 conversation.id,
@@ -249,9 +242,9 @@ impl AgentSession {
             .map_err(|error| {
                 format!("cannot start {}: {error}", conversation.agent_id)
             })?;
-        // An ACP agent says nothing before `initialize`, so routing after
-        // the spawn loses no output.
-        let (output, exited) = daemon.route(spawned.process_id.clone(), 0);
+        // An ACP agent says nothing before `initialize`, so the attach's
+        // buffer is empty; attaching catches an agent that died at once.
+        let (_, output, exited) = daemon.attach(&spawned.process_id).await?;
         tracing::info!(
             "started agent process {} for {}",
             spawned.process_id,
@@ -283,8 +276,13 @@ impl AgentSession {
             ended,
             takes_images,
         };
+        // Streamed text is stored and told in batches; this sends the
+        // last batch when no chunk follows it.
+        let mut flush = tokio::time::interval(TEXT_FLUSH);
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = flush.tick() => self.recorder.flush().await,
                 command = commands.recv() => match command {
                     Some(command) => self.handle(&live, command).await,
                     None => return Ok(()),
@@ -614,7 +612,6 @@ impl AgentSession {
                 "该 agent 不支持图片",
             ));
         }
-        Attachment::check_all(&message.images)?;
         let busy = self.recorder.is_busy().await;
         let urgent = match (busy, delivery) {
             (false, _) => {
@@ -627,6 +624,8 @@ impl AgentSession {
             (true, Delivery::AfterTurn) => false,
             (true, Delivery::Interrupt) => true,
         };
+        // A queued message is checked now; one sent now, by its turn.
+        Attachment::check_all(&message.images)?;
         let queued_id = self
             .recorder
             .with_queue(|queue| queue.push(message, urgent))

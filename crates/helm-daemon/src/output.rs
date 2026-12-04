@@ -54,12 +54,12 @@ impl OutputBuffer {
 
     /// Returns the buffered text, the offset of its first byte and the
     /// offset just past it.
-    pub(crate) fn snapshot(&mut self) -> (String, u64, u64) {
-        let joined: String = self.chunks.drain(..).collect();
+    ///
+    /// It leaves the chunks as they are: merging them would make every
+    /// later trim move up to `limit` bytes.
+    pub(crate) fn snapshot(&self) -> (String, u64, u64) {
+        let joined: String = self.chunks.iter().map(String::as_str).collect();
         let start = self.total - joined.len() as u64;
-        if !joined.is_empty() {
-            self.chunks.push_back(joined.clone());
-        }
         (joined, start, self.total)
     }
 }
@@ -119,6 +119,20 @@ mod tests {
         assert_eq!(buffer.snapshot(), ("cdef".to_owned(), 2, 6));
         assert_eq!(buffer.append("g"), 6);
         assert_eq!(buffer.snapshot(), ("defg".to_owned(), 3, 7));
+    }
+
+    #[test]
+    fn snapshot_leaves_chunks_separate() {
+        let mut buffer = OutputBuffer::new(4);
+        buffer.append("ab");
+        buffer.append("cd");
+        let _ = buffer.snapshot();
+        assert_eq!(buffer.chunks.len(), 2);
+        // Trimming after a snapshot cuts only the oldest chunk.
+        buffer.append("e");
+        assert_eq!(buffer.chunks, ["b", "cd", "e"]);
+        assert_eq!(buffer.size, 4);
+        assert_eq!(buffer.snapshot(), ("bcde".to_owned(), 1, 5));
     }
 
     #[test]

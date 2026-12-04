@@ -9,7 +9,7 @@ use helm_protocol::core::{
     CoreEvent, RpcError, TerminalExit, TerminalOpened, TerminalOutput,
 };
 use helm_protocol::daemon::{
-    Attach, Io, Kill, Launch, ProcessId, Release, Resize, Spawn, Write,
+    Io, Kill, Launch, ProcessId, Resize, Spawn, Write,
 };
 use tokio::sync::broadcast;
 
@@ -92,15 +92,11 @@ impl Terminals {
             .await
             .map_err(|error| Self::failed("starting a shell", error))?;
         let id = spawned.process_id;
-        // Route first, then read what it printed before the route existed.
-        let (mut output, mut exited) = daemon.route(id.clone(), u64::MAX);
-        let attached = client
-            .call(Attach {
-                process_id: id.clone(),
-            })
+        // Read what it printed before the route existed.
+        let (attached, mut output, mut exited) = daemon
+            .attach(&id)
             .await
             .map_err(|error| Self::failed("attaching a shell", error))?;
-        daemon.start_at(&id, attached.end_offset);
         Self::lock(&self.open).insert(id.clone());
         tracing::info!(
             "opened terminal {} running {} in {}",
@@ -135,19 +131,8 @@ impl Terminals {
                 }
             };
             tracing::info!("terminal {} ended: {:?}", terminal_id, status);
+            // The daemon link releases the exited process.
             Self::lock(&open).remove(&ProcessId(terminal_id.clone()));
-            if let Err(error) = client
-                .call(Release {
-                    process_id: ProcessId(terminal_id.clone()),
-                })
-                .await
-            {
-                tracing::warn!(
-                    "releasing terminal {} failed: {}",
-                    terminal_id,
-                    error
-                );
-            }
             let _ = events.send(CoreEvent::TerminalExit(TerminalExit {
                 terminal_id,
                 code: status.and_then(|status| status.code),

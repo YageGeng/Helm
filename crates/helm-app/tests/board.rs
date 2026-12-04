@@ -3,20 +3,12 @@
 //!
 //! Needs git, the network (npx fetches the adapter) and a Codex login.
 
-use std::path::Path;
-use std::process::Command;
+mod common;
+
 use std::time::Duration;
 
-use helm_client::CoreClient;
-use helm_core::CoreServer;
-use helm_daemon::Server;
-use helm_protocol::HelmPaths;
-use helm_protocol::core::{ClientKind, CoreEndpoint};
 use helm_protocol::model::NewProject;
-use helm_store::Store;
-use nsh_core::element::Root;
-use nsh_core::prelude::{Size, px};
-use nsh_engine::EngineConfig;
+use nsh_core::prelude::px;
 use nsh_testing::Headless;
 
 /// Longest the agent's turn may take.
@@ -24,57 +16,12 @@ const TURN: Duration = Duration::from_secs(240);
 /// How long the shell may take to connect, load or apply a change.
 const LOAD: Duration = Duration::from_secs(10);
 
-/// Runs `git` in `dir`; the test fails if it fails.
-fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("git runs");
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 /// Serves a daemon and a core in a fresh home with one project, `shop`, a
 /// git repository with one commit.
-fn serve() -> (tokio::runtime::Runtime, HelmPaths) {
-    let runtime = tokio::runtime::Runtime::new().expect("runtime starts");
-    let home = std::env::temp_dir()
-        .join(format!("helm-app-board-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    let repo = home.join("shop");
-    std::fs::create_dir_all(&repo).expect("repo dir");
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.email", "test@example.invalid"]);
-    git(&repo, &["config", "user.name", "Helm test"]);
-    std::fs::write(repo.join("README.md"), "# shop\n").expect("readme");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-q", "-m", "init"]);
-    let paths = HelmPaths::new(home);
-    let core_paths = paths.clone();
-    runtime.block_on(async move {
-        let daemon = Server::bind(&core_paths.daemon_socket(), "test")
-            .await
-            .expect("daemon binds");
-        tokio::spawn(daemon.run(std::future::pending()));
-        let server = CoreServer::bind(&core_paths, "test")
-            .await
-            .expect("core binds");
-        let store = Store::open(&core_paths.database())
-            .await
-            .expect("store opens");
-        tokio::spawn(server.run(store, std::future::pending()));
-
-        let bytes = std::fs::read(core_paths.core_file()).expect("core.json");
-        let endpoint: CoreEndpoint =
-            serde_json::from_slice(&bytes).expect("core.json parses");
-        let (client, _) = CoreClient::connect(&endpoint, ClientKind::Desktop)
-            .await
-            .expect("seed client connects");
+fn serve() -> common::Served {
+    common::serve("board", async |client, home| {
+        let repo = home.join("shop");
+        common::git_repo(&repo, "# shop\n");
         client
             .call(NewProject {
                 path: repo,
@@ -83,8 +30,7 @@ fn serve() -> (tokio::runtime::Runtime, HelmPaths) {
             })
             .await
             .expect("project created");
-    });
-    (runtime, paths)
+    })
 }
 
 /// Fills in and submits the new-task form.
@@ -114,18 +60,9 @@ fn create_task(
 
 #[test]
 fn board_runs_a_task_through_its_states() {
-    let (_runtime, paths) = serve();
-    // SAFETY: set before the app starts and before any other thread of
-    // this test reads the environment; this file holds one test.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var(helm_protocol::HOME_ENV, paths.home());
-    }
-    let mut app =
-        Headless::start(EngineConfig::new(Root::of::<helm_app::App>()))
-            .expect("app starts headless");
-    app.set_viewport(Size::new(px(1280.0), px(800.0)))
-        .expect("window sized");
+    let served = serve();
+    let paths = &served.paths;
+    let mut app = common::start_app(&served);
     app.wait_for_within("text:shop", LOAD)
         .expect("project loaded");
     app.press("text:/^任务$/ >> nth=0").expect("board opened");

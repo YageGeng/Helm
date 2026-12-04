@@ -342,7 +342,7 @@ Antumi 表多，有两个原因：
 - worktree 生命周期（创建、清理规则严格照搬 §1.2）。
 - 检查器：分支 diff、改动文件列表（按改动着色）。（2026-12-04：3.3 已完成，设计见 `docs/specs/M3-tasks.md` §4。core 新增 `task.changes`、`task.diff`：从任务开始时的提交算起，worktree 还在时包含未提交和未跟踪的文件，清理后从保留的分支读取；diff 超过 256 KB 截断。右侧面板在任务详情和任务对话里列出改动文件（A/U 绿、M/R 蓝、D 红）和行数，点开用 nsh `DiffView` 显示。core 和 app 的测试都覆盖了，并做了变异检查。回合中的改动要点「刷新」，提交列表没做）
 - 文件面板（Editor + Markdown 预览）、终端面板（nsh `Terminal`）、Git 面板。（2026-12-04：3.4 已完成，设计见 `docs/specs/M3-tasks.md` §5。右侧面板分「改动 / 文件 / 终端 / Git」四个标签，都作用在任务的 worktree 或项目目录，由 core 解析，路径不能越出目录（含符号链接）。终端由 daemon 用 PTY 运行用户的 shell，app 用 libghostty 模拟器显示，切换标签后回放输出；关闭时发 SIGHUP（交互式 shell 会忽略 SIGTERM）。文件标签可筛选、用 nsh `Editor` 编辑保存、Markdown 预览；Git 标签显示分支、未提交改动并可提交全部。`crates/helm-core/tests/workbench.rs` 和 `crates/helm-app/tests/workbench.rs` 不需要 agent，各约 1–3 秒，并做了变异检查。真实窗口里的显示没有截图；push/pull/切分支没做）
-- 分屏（两列会话，⌘1/⌘2）、⌘K 搜索、可自定义快捷键。
+- 分屏（两列会话，⌘1/⌘2）、⌘K 搜索、可自定义快捷键。（2026-12-04：3.5 已完成，设计见 `docs/specs/M3-tasks.md` §6。聊天状态拆成每列一份的 `ChatPane`；分屏规则照搬 Antumi 的 `conversation-split.ts`（侧栏「在旁边打开」、Ctrl+\ 切换并恢复上次的两列、Ctrl+1/2 聚焦、每列可关闭）；Ctrl+K 用 nsh `Command`，按 Antumi 的 `matchScore` 排序，分全部/会话/任务/文件；9 个快捷键按 Antumi 的默认键固定绑定，弹窗打开时不响应。决定不做自定义快捷键。同期完成：UI 按 Antumi 重做（看板、任务详情、新建任务弹窗、聊天页、右侧面板），中英文 i18n（nsh `t!`，状态栏切换语言，单元测试检查每个文案两种语言都有）。`shortcut:` 不搜聊天内容（要 core 全文索引）；Ctrl+点击、右键菜单「在旁边打开」未做）
 
 ### M4 Android
 

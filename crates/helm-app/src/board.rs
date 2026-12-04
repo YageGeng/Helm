@@ -1,7 +1,6 @@
 //! The task board, its new-task form and a task's details
 //! (`docs/specs/M3-tasks.md` §3).
 
-use helm_client::CoreClientError;
 use helm_protocol::core::{
     CancelTask, CleanWorktree, CoreMethod, DeleteTask, ListTasks, MoveTask,
     ReopenTask, StartMode, StartTask, SubmitTask,
@@ -220,23 +219,7 @@ impl Workspace {
         M::Result: 'static,
     {
         self.task_notice.set(None);
-        self.task(async move {
-            let Some(client) = self.client() else {
-                tracing::warn!("{} before the core connected", M::NAME);
-                return;
-            };
-            match client.call(request).await {
-                Ok(result) => done(self, result),
-                Err(error) => {
-                    tracing::warn!("{} failed: {}", M::NAME, error);
-                    let shown = match error {
-                        CoreClientError::Rpc(refusal) => refusal.message,
-                        other => other.to_string(),
-                    };
-                    self.task_notice.set(Some(shown));
-                }
-            }
-        });
+        self.request(request, self.task_notice, done);
     }
 
     /// The name of agent `id`, or the id when it is unknown.
@@ -258,46 +241,6 @@ impl Workspace {
                 .map(|project| project.name.clone())
                 .unwrap_or_default()
         })
-    }
-
-    /// A pill choice of the new-task dialog (Antumi `.property-chip`);
-    /// `selected` fills it.
-    fn chip(
-        label: String,
-        selected: impl Fn() -> bool + Clone + 'static,
-        on_press: impl Fn() + 'static,
-    ) -> impl IntoElement {
-        let (edge, fill, ink) = (selected.clone(), selected.clone(), selected);
-        view()
-            .h(px(32.0))
-            .px(px(12.0))
-            .justify_center()
-            .rounded(px(999.0))
-            .border_1()
-            .border_color(move || {
-                if edge() {
-                    token("border-2")()
-                } else {
-                    theme().border
-                }
-            })
-            .bg(move || {
-                if fill() {
-                    token("fill-2")()
-                } else {
-                    token("surface")()
-                }
-            })
-            .hover(|s| s.bg(token("fill")))
-            .label(label.clone())
-            .on_press(on_press)
-            .child(text(label).text_size(px(13.0)).text_color(move || {
-                if ink() {
-                    theme().foreground
-                } else {
-                    token("text-muted")()
-                }
-            }))
     }
 
     /// The refusal or result of the last task action, if any.
@@ -322,11 +265,20 @@ impl Workspace {
         )
     }
 
-    /// Opens the new-task dialog with an empty draft.
-    fn open_task_form(self) {
+    /// Opens the new-task dialog with the draft as it was left: only a
+    /// created task empties it.
+    pub(crate) fn open_task_form(self) {
         self.task_notice.set(None);
-        self.task_draft.set(TaskDraft::builder().build());
         self.task_form_open.set(true);
+    }
+
+    /// Clears the task notice whenever the page changes, so a refusal is
+    /// not shown on another task.
+    pub(crate) fn watch_board(self) {
+        effect(move || {
+            self.route.with(|_| ());
+            self.task_notice.set(None);
+        });
     }
 
     /// The board: its toolbar, one tinted column per status, and the
@@ -410,7 +362,9 @@ impl Workspace {
 
     /// One status's column, washed in the status's color.
     fn board_column(self, status: TaskStatus) -> impl IntoElement {
-        let tasks = move || {
+        // Filtered once per change of the tasks, shared by the count, the
+        // cards and the empty mark.
+        let column = computed(move || {
             self.tasks.with(|tasks| {
                 tasks
                     .iter()
@@ -418,7 +372,8 @@ impl Workspace {
                     .cloned()
                     .collect::<Vec<_>>()
             })
-        };
+        });
+        let count = move || column.with(Vec::len);
         let tint = status_token(status);
         view()
             .min_w(px(240.0))
@@ -435,7 +390,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(8.0))
                     .label(move || {
-                        format!("{} · {}", t!(status.label()), tasks().len())
+                        format!("{} · {}", t!(status.label()), count())
                     })
                     .child(status_icon(status))
                     .child(
@@ -444,7 +399,7 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        text(move || tasks().len().to_string())
+                        text(move || count().to_string())
                             .text_size(px(SMALL))
                             .text_color(token("text-3")),
                     ),
@@ -456,12 +411,12 @@ impl Workspace {
                         .pb(px(8.0))
                         .gap(px(8.0))
                         .child(each(
-                            tasks,
+                            move || column.get(),
                             |task| task.id.clone(),
                             move |task, _| self.task_card(task),
                         ))
                         .child(when(
-                            move || tasks().is_empty(),
+                            move || count() == 0,
                             || {
                                 view()
                                     .h(px(64.0))
@@ -729,7 +684,7 @@ impl Workspace {
             move |project, _| {
                 let project = project.get_untracked();
                 let (id, chosen) = (project.id.clone(), project.id);
-                Self::chip(
+                ui::chip(
                     project.name,
                     move || {
                         draft.with(|d| d.project_id.as_ref() == Some(&chosen))
@@ -762,7 +717,7 @@ impl Workspace {
             move |agent, _| {
                 let agent = agent.get_untracked();
                 let (id, chosen) = (agent.id.clone(), agent.id);
-                Self::chip(
+                ui::chip(
                     agent.name,
                     move || {
                         draft.with(|d| {
@@ -795,7 +750,7 @@ impl Workspace {
             move |task, _| {
                 let task = task.get_untracked();
                 let (id, chosen) = (task.id.clone(), task.id);
-                Self::chip(
+                ui::chip(
                     t!("依赖：%{title}", title = task.title),
                     move || draft.with(|d| d.depends_on.contains(&chosen)),
                     move || {
@@ -859,8 +814,11 @@ impl Workspace {
             .agent_id(agent_id)
             .depends_on(draft.depends_on)
             .build();
-        self.act(new, |workspace, _| {
-            workspace.task_form_open.set(false);
+        // Closed before sending, so a second press cannot create it twice;
+        // a refusal shows on the board and the draft stays for a retry.
+        self.task_form_open.set(false);
+        self.act(new, |workspace, task| {
+            tracing::info!("created task {}", task.id);
             workspace.task_draft.set(TaskDraft::builder().build());
         });
     }
@@ -894,11 +852,15 @@ impl Workspace {
     /// A task's page (Antumi `TaskDetail`): a breadcrumb header, then the
     /// title, actions and details beside a panel of its properties.
     pub(crate) fn task_page(self) -> impl IntoElement {
+        // Looked up once per change, shared by every part of the page.
+        let open = computed(move || self.open_task());
         let shown = move |read: fn(Workspace, &Task) -> String| {
             move || {
-                self.open_task()
-                    .map(|task| read(self, &task))
-                    .unwrap_or_default()
+                open.with(|task| {
+                    task.as_ref()
+                        .map(|task| read(self, task))
+                        .unwrap_or_default()
+                })
             }
         };
         let prop = |name: &'static str, value: AnyElement| {
@@ -966,31 +928,39 @@ impl Workspace {
                                 .flex_1()
                                 .gap(px(16.0))
                                 .child(
-                                    text(move || self.open_task_title())
+                                    text(shown(|_, task| task.title.clone()))
                                         .text_size(px(26.0))
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
-                                .child(self.task_actions())
+                                .child(self.task_actions(open))
                                 .child(self.task_notice_line())
                                 .child(
                                     when(
                                         move || {
-                                            self.open_task().is_some_and(
-                                                |task| {
-                                                    !task.body.trim().is_empty()
-                                                },
-                                            )
+                                            open.with(|task| {
+                                                task.as_ref().is_some_and(
+                                                    |task| {
+                                                        !task
+                                                            .body
+                                                            .trim()
+                                                            .is_empty()
+                                                    },
+                                                )
+                                            })
                                         },
                                         move || {
                                             text_view()
                                                 .markdown(move || {
-                                                    self.open_task().map(
-                                                        |task| {
-                                                            SharedString::from(
-                                                                task.body,
-                                                            )
-                                                        },
-                                                    )
+                                                    open.with(|task| {
+                                                        task.as_ref().map(
+                                                            |task| {
+                                                                SharedString::from(
+                                                                    task.body
+                                                                        .clone(),
+                                                                )
+                                                            },
+                                                        )
+                                                    })
                                                 })
                                                 .selectable(true)
                                                 .text_size(px(15.0))
@@ -1021,9 +991,11 @@ impl Workspace {
                                         .child(TaskStatus::ALL.map(|status| {
                                             when(
                                                 move || {
-                                                    self.open_task()
-                                                        .map(|task| task.status)
-                                                        == Some(status)
+                                                    open.with(|task| {
+                                                        task.as_ref()
+                                                            .map(|task| task.status)
+                                                            == Some(status)
+                                                    })
                                                 },
                                                 move || status_icon(status),
                                             )
@@ -1054,11 +1026,13 @@ impl Workspace {
                                 ))
                                 .child(prop(
                                     "依赖",
-                                    self.dependency_list(false).into_element(),
+                                    self.dependency_list(open, false)
+                                        .into_element(),
                                 ))
                                 .child(prop(
                                     "被依赖",
-                                    self.dependency_list(true).into_element(),
+                                    self.dependency_list(open, true)
+                                        .into_element(),
                                 ))
                                 .child(
                                     view()
@@ -1068,10 +1042,12 @@ impl Workspace {
                                         .border_t_color(move || theme().border)
                                         .child(
                                             text(move || {
-                                                let created = self
-                                                    .open_task()
-                                                    .map_or(0, |task| {
-                                                        task.created_at
+                                                let created =
+                                                    open.with(|task| {
+                                                        task.as_ref().map_or(
+                                                            0,
+                                                            |task| task.created_at,
+                                                        )
                                                     });
                                                 let elapsed =
                                                     self.now.get() - created;
@@ -1091,19 +1067,26 @@ impl Workspace {
             )
     }
 
-    /// The open task's actions: the first is its main step.
-    fn task_actions(self) -> impl IntoElement {
+    /// The open task's actions: the first is its main step. "Open the
+    /// conversation" is left out while the task has none.
+    fn task_actions(self, open: Memo<Option<Task>>) -> impl IntoElement {
         view().flex_row().flex_wrap().gap(px(8.0)).child(each(
             move || {
-                self.open_task()
-                    .map(|task| {
-                        TaskAction::offered(task.status)
-                            .iter()
-                            .copied()
-                            .enumerate()
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
+                open.with(|task| {
+                    task.as_ref()
+                        .map(|task| {
+                            TaskAction::offered(task.status)
+                                .iter()
+                                .copied()
+                                .filter(|action| {
+                                    *action != TaskAction::OpenChat
+                                        || task.conversation_id.is_some()
+                                })
+                                .enumerate()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
             },
             |(_, action)| action.label(),
             move |entry, _| {
@@ -1117,7 +1100,7 @@ impl Workspace {
                         Tone::Plain
                     },
                     move || {
-                        if let Some(task) = self.open_task() {
+                        if let Some(task) = open.get_untracked() {
                             action.run(self, &task);
                         }
                     },
@@ -1130,9 +1113,13 @@ impl Workspace {
 
     /// The open task's dependencies, or with `dependents` the tasks that
     /// wait on it: one line each, with its status.
-    fn dependency_list(self, dependents: bool) -> impl IntoElement {
+    fn dependency_list(
+        self,
+        open: Memo<Option<Task>>,
+        dependents: bool,
+    ) -> impl IntoElement {
         let ids = move || {
-            let Some(open) = self.open_task() else {
+            let Some(open) = open.get() else {
                 return Vec::new();
             };
             if dependents {
@@ -1161,9 +1148,11 @@ impl Workspace {
                 ids,
                 |id| id.clone(),
                 move |id, _| {
+                    // The id is the row's key; its title and status follow
+                    // the task as it changes.
                     let id = id.get_untracked();
-                    let (title, status) = self.task_line(&id);
                     let target = id.clone();
+                    let titled = id.clone();
                     view()
                         .flex_row()
                         .items_center()
@@ -1173,9 +1162,80 @@ impl Workspace {
                         .on_press(move || {
                             self.route.set(Route::Task(target.clone()))
                         })
-                        .children(status.map(status_icon))
-                        .child(text(title).text_size(px(13.0)).truncate())
+                        .child(TaskStatus::ALL.map(|status| {
+                            let id = id.clone();
+                            when(
+                                move || self.task_line(&id).1 == Some(status),
+                                move || status_icon(status),
+                            )
+                        }))
+                        .child(
+                            text(move || self.task_line(&titled).0)
+                                .text_size(px(13.0))
+                                .truncate(),
+                        )
                 },
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use helm_protocol::model::TaskStatus;
+
+    use super::TaskAction;
+
+    /// Whether `action` may start from `status`, by the state table of
+    /// `docs/specs/M3-tasks.md` §2.2; actions that move no state may.
+    fn allowed(action: TaskAction, status: TaskStatus) -> bool {
+        use TaskStatus::{Abandoned, Done, Pending, Review, Running};
+        match action {
+            TaskAction::StartPlan | TaskAction::StartDirect => {
+                status == Pending
+            }
+            TaskAction::Accept | TaskAction::MarkDone => {
+                matches!(status, Pending | Running | Review)
+            }
+            TaskAction::Submit => status == Running,
+            TaskAction::Cancel => !matches!(status, Done | Abandoned),
+            TaskAction::Reopen => matches!(status, Done | Abandoned),
+            TaskAction::OpenChat | TaskAction::Clean | TaskAction::Delete => {
+                true
+            }
+        }
+    }
+
+    #[test]
+    fn offered_actions_follow_the_state_table() {
+        for status in TaskStatus::ALL {
+            let offered = TaskAction::offered(status);
+            for action in offered {
+                assert!(
+                    allowed(*action, status),
+                    "{action:?} offered from {status:?}"
+                );
+            }
+            assert_eq!(
+                offered.first(),
+                Some(&TaskAction::card(status)),
+                "the main step of {status:?} is its card's"
+            );
+        }
+    }
+
+    #[test]
+    fn cards_offer_the_board_step() {
+        // §3.1: pending starts (plan mode), running submits, review
+        // accepts, done and cancelled reopen.
+        let expected = [
+            (TaskStatus::Pending, TaskAction::StartPlan),
+            (TaskStatus::Running, TaskAction::Submit),
+            (TaskStatus::Review, TaskAction::Accept),
+            (TaskStatus::Done, TaskAction::Reopen),
+            (TaskStatus::Abandoned, TaskAction::Reopen),
+        ];
+        for (status, action) in expected {
+            assert_eq!(TaskAction::card(status), action, "{status:?}");
+        }
     }
 }

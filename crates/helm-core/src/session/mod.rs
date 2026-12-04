@@ -19,8 +19,10 @@ use helm_protocol::core::{
     RespondPermission, RpcError, SendMessage, SendQueued, SetConfig,
     TurnStarted, Unqueue,
 };
+use helm_protocol::daemon::{Kill, List};
 use helm_protocol::model::{
-    ChatContent, ConfigOption, ConversationId, StopReason, TurnEnd,
+    ChatContent, ConfigOption, ConversationId, ConversationStatus, StopReason,
+    TurnEnd,
 };
 use helm_store::Store;
 use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
@@ -158,6 +160,72 @@ impl Sessions {
         tracing::info!("stopping {} agent sessions", live.len());
         // Closing a session's commands ends it cleanly.
         live.clear();
+    }
+
+    /// Ends `conversation_id`'s agent: an idle session stops quietly; a
+    /// session in a turn sees its agent exit and ends the turn. Its next
+    /// message starts a new agent. `shortcut:` only a core connected to
+    /// the daemon stops agents; an agent left by an earlier core runs on
+    /// until its conversation is used again.
+    pub(crate) async fn stop(&self, conversation_id: &ConversationId) {
+        let Some(daemon) = self.daemon.get() else {
+            return;
+        };
+        let busy = match self.store.conversation(conversation_id).await {
+            Ok(conversation) => conversation.is_some_and(|conversation| {
+                matches!(
+                    conversation.status,
+                    ConversationStatus::Running | ConversationStatus::Waiting
+                )
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    "reading {} to stop its agent failed: {}",
+                    conversation_id,
+                    error
+                );
+                true
+            }
+        };
+        if !busy {
+            self.live.lock().await.remove(conversation_id);
+        }
+        let client = daemon.client();
+        let owner = format!("conversation:{conversation_id}");
+        let processes = match client.call(List {}).await {
+            Ok(list) => list.processes,
+            Err(error) => {
+                tracing::warn!(
+                    "listing agents to stop {} failed: {}",
+                    conversation_id,
+                    error
+                );
+                return;
+            }
+        };
+        let running = processes.into_iter().filter(|info| {
+            info.owner.as_deref() == Some(&owner) && info.exit.is_none()
+        });
+        for info in running {
+            tracing::info!(
+                "stopping agent process {} of {}",
+                info.process_id,
+                conversation_id
+            );
+            if let Err(error) = client
+                .call(Kill {
+                    process_id: info.process_id.clone(),
+                    force: false,
+                })
+                .await
+            {
+                tracing::warn!(
+                    "stopping agent process {} failed: {}",
+                    info.process_id,
+                    error
+                );
+            }
+        }
     }
 
     /// The daemon, connected (and started) on first use.

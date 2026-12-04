@@ -34,9 +34,12 @@ impl Workspace {
     /// Reloads the changes whenever the panel opens, the inspected task
     /// changes or that task's state changes.
     pub(crate) fn watch_inspector(self) {
+        // A memo, so changes to other tasks or conversations do not reload
+        // the changes nor clear the panel's note.
+        let inspected = computed(move || self.inspected_task());
         effect(move || {
             let open = self.inspector_open.get();
-            match self.inspected_task() {
+            match inspected.get() {
                 Some(id) if open => self.load_changes(id),
                 _ => {
                     self.changes.set(None);
@@ -62,16 +65,27 @@ impl Workspace {
             let Some(client) = self.client() else {
                 return;
             };
-            match client.call(GetTaskChanges { id: id.clone() }).await {
+            let reply = client.call(GetTaskChanges { id: id.clone() }).await;
+            if self.inspected_task().as_ref() != Some(&id) {
+                tracing::info!("dropped the changes of task {}: left", id);
+                return;
+            }
+            match reply {
                 Ok(changes) => {
-                    let still = self.file_diff.with_untracked(|diff| {
-                        diff.as_ref().is_some_and(|diff| {
-                            changes
-                                .files
-                                .iter()
-                                .any(|file| file.path == diff.path)
-                        })
+                    // The open diff stays only for the same task and a
+                    // file still changed.
+                    let same_task = self.changes.with_untracked(|held| {
+                        held.as_ref().is_some_and(|held| held.id == id)
                     });
+                    let still = same_task
+                        && self.file_diff.with_untracked(|diff| {
+                            diff.as_ref().is_some_and(|diff| {
+                                changes
+                                    .files
+                                    .iter()
+                                    .any(|file| file.path == diff.path)
+                            })
+                        });
                     if !still {
                         self.file_diff.set(None);
                     }
@@ -94,7 +108,17 @@ impl Workspace {
             let Some(client) = self.client() else {
                 return;
             };
-            match client.call(GetTaskDiff { id, path }).await {
+            let reply = client
+                .call(GetTaskDiff {
+                    id: id.clone(),
+                    path,
+                })
+                .await;
+            if self.inspected_task().as_ref() != Some(&id) {
+                tracing::info!("dropped a diff of task {}: left", id);
+                return;
+            }
+            match reply {
                 Ok(diff) => self.file_diff.set(Some(diff)),
                 Err(error) => {
                     tracing::warn!("loading a diff failed: {}", error);
@@ -216,9 +240,7 @@ impl Workspace {
                             })
                         },
                         |file| file.path.clone(),
-                        move |file, _| {
-                            self.file_row(file.get_untracked(), true)
-                        },
+                        move |file, _| self.file_row(file, true),
                     ),
                 )))
         })
@@ -226,23 +248,28 @@ impl Workspace {
 
     /// One changed file (Antumi `.changed-file`): its mark, its name in
     /// the change's color with its folder muted, and its line counts;
-    /// with `opens_diff`, press for its diff in the inspected task.
+    /// with `opens_diff`, press for its diff in the inspected task. The
+    /// path is the row's key; its kind and counts follow `file`.
     pub(crate) fn file_row(
         self,
-        file: ChangedFile,
+        file: ReadSignal<ChangedFile>,
         opens_diff: bool,
     ) -> impl IntoElement {
         // Antumi's colors: new files green, edits blue, deletions red.
-        let tint = match file.kind {
-            ChangeKind::Added | ChangeKind::Untracked => "status-done",
-            ChangeKind::Modified | ChangeKind::Renamed => "info",
-            ChangeKind::Deleted => "destructive",
+        let tint = move || {
+            token(file.with(|file| match file.kind {
+                ChangeKind::Added | ChangeKind::Untracked => "status-done",
+                ChangeKind::Modified | ChangeKind::Renamed => "info",
+                ChangeKind::Deleted => "destructive",
+            }))()
         };
-        let (folder, name) = match file.path.rsplit_once('/') {
+        let path = file.with_untracked(|file| file.path.clone());
+        let (folder, name) = match path.rsplit_once('/') {
             Some((folder, name)) => (folder.to_owned(), name.to_owned()),
-            None => (String::new(), file.path.clone()),
+            None => (String::new(), path.clone()),
         };
-        let path = file.path.clone();
+        let counts =
+            move || file.with(|file| file.additions.zip(file.deletions));
         view()
             .px(px(6.0))
             .py(px(4.0))
@@ -251,7 +278,7 @@ impl Workspace {
             .items_center()
             .gap(px(8.0))
             .hover(|s| s.bg(token("fill")))
-            .label(t!("改动：%{path}", path = file.path))
+            .label(t!("改动：%{path}", path = path))
             .on_press(move || {
                 if !opens_diff {
                     return;
@@ -261,17 +288,17 @@ impl Workspace {
                 }
             })
             .child(
-                text(file.kind.mark())
+                text(move || file.with(|file| file.kind.mark()))
                     .w(px(14.0))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .font_family(ui::MONO)
-                    .text_color(token(tint)),
+                    .text_color(tint),
             )
             .child(
                 text(name)
                     .text_size(px(SMALL))
-                    .text_color(token(tint))
+                    .text_color(tint)
                     .flex_shrink_0(),
             )
             .child(
@@ -281,28 +308,37 @@ impl Workspace {
                     .truncate()
                     .flex_1(),
             )
-            .child(match (file.additions, file.deletions) {
-                (Some(added), Some(removed)) => view()
-                    .flex_row()
-                    .gap(px(4.0))
-                    .child(
-                        text(format!("+{added}"))
-                            .text_size(px(11.0))
-                            .font_family(ui::MONO)
-                            .text_color(token("status-done")),
-                    )
-                    .child(
-                        text(format!("−{removed}"))
-                            .text_size(px(11.0))
-                            .font_family(ui::MONO)
-                            .text_color(move || theme().destructive),
-                    ),
-                _ => view().child(
+            .child(
+                when(
+                    move || counts().is_some(),
+                    move || {
+                        let (added, removed) = (
+                            move || counts().map_or(0, |(added, _)| added),
+                            move || counts().map_or(0, |(_, removed)| removed),
+                        );
+                        view()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(
+                                text(move || format!("+{}", added()))
+                                    .text_size(px(11.0))
+                                    .font_family(ui::MONO)
+                                    .text_color(token("status-done")),
+                            )
+                            .child(
+                                text(move || format!("−{}", removed()))
+                                    .text_size(px(11.0))
+                                    .font_family(ui::MONO)
+                                    .text_color(move || theme().destructive),
+                            )
+                    },
+                )
+                .otherwise(|| {
                     text(t!("二进制"))
                         .text_size(px(11.0))
-                        .text_color(token("text-3")),
-                ),
-            })
+                        .text_color(token("text-3"))
+                }),
+            )
     }
 
     /// The open file's diff (Antumi `.inspector-diff`): a header with the

@@ -1,11 +1,8 @@
 //! Client of the daemon's NDJSON protocol, used by the core.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use helm_protocol::daemon::{
     DAEMON_PROTOCOL_VERSION, DaemonError, DaemonEvent, DaemonLine,
     DaemonMethod, Hello, HelloResult, MAX_LINE_BYTES, Outcome, RequestLine,
@@ -13,6 +10,8 @@ use helm_protocol::daemon::{
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+
+use crate::calls::Calls;
 
 /// Why a daemon call failed.
 #[derive(Debug, thiserror::Error)]
@@ -38,26 +37,12 @@ impl From<oneshot::error::RecvError> for ClientError {
     }
 }
 
-/// Replies the client still waits for, by request id.
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Outcome>>>>;
-
-/// Locks the pending table; a panic elsewhere must not wedge every call.
-fn lock(
-    pending: &Pending,
-) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Outcome>>> {
-    pending
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// A connection to the daemon.
 ///
 /// Events arrive on the receiver [`DaemonClient::connect`] returns; it is
 /// unbounded so no output is ever dropped on the client side.
 pub struct DaemonClient {
-    out: mpsc::UnboundedSender<String>,
-    pending: Pending,
-    next_id: AtomicU64,
+    calls: Calls<Outcome>,
     daemon: HelloResult,
 }
 
@@ -79,21 +64,10 @@ impl DaemonClient {
             read,
             LinesCodec::new_with_max_length(MAX_LINE_BYTES),
         );
-        let mut sink = FramedWrite::new(write, LinesCodec::new());
-        let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let sink = FramedWrite::new(write, LinesCodec::new());
         let (events, events_rx) = mpsc::unbounded_channel();
-        let pending: Pending = Arc::default();
+        let (calls, replies) = Calls::spawn(sink, "daemon");
 
-        tokio::spawn(async move {
-            while let Some(line) = out_rx.recv().await {
-                if let Err(error) = sink.send(line).await {
-                    tracing::warn!("writing to daemon failed: {}", error);
-                    break;
-                }
-            }
-        });
-
-        let reader_pending = Arc::clone(&pending);
         tokio::spawn(async move {
             while let Some(line) = lines.next().await {
                 let line = match line {
@@ -105,11 +79,7 @@ impl DaemonClient {
                 };
                 match serde_json::from_str::<DaemonLine>(&line) {
                     Ok(DaemonLine::Reply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&reader_pending).remove(&reply.id)
-                        {
-                            let _ = waiter.send(reply.outcome);
-                        }
+                        replies.resolve(reply.id, reply.outcome);
                     }
                     Ok(DaemonLine::Event(event)) => {
                         // The owner dropped the receiver: it wants no events.
@@ -124,14 +94,12 @@ impl DaemonClient {
                 }
             }
             tracing::info!("daemon connection closed");
-            // Dropping the waiters fails their calls with `Disconnected`.
-            lock(&reader_pending).clear();
+            // Dropping `replies` fails every waiting and later call.
+            drop(replies);
         });
 
         let mut client = Self {
-            out,
-            pending,
-            next_id: AtomicU64::new(1),
+            calls,
             daemon: HelloResult {
                 version: String::new(),
                 pid: 0,
@@ -164,18 +132,13 @@ impl DaemonClient {
         &self,
         params: M,
     ) -> Result<M::Result, ClientError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.calls.next_id();
         let line = serde_json::to_string(&RequestLine {
             id,
             request: params.into(),
         })?;
-        let (waiter, reply) = oneshot::channel();
-        lock(&self.pending).insert(id, waiter);
-        if self.out.send(line).is_err() {
-            lock(&self.pending).remove(&id);
-            return Err(ClientError::Disconnected);
-        }
-        match reply.await? {
+        let reply = self.calls.send(id, line).await;
+        match reply.ok_or(ClientError::Disconnected)? {
             Outcome::Result(value) => Ok(serde_json::from_value(value)?),
             Outcome::Error(error) => Err(error.into()),
         }

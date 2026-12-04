@@ -213,3 +213,44 @@ pub(crate) fn empty_note(
         .text_size(px(SMALL))
         .text_color(token("text-muted"))
 }
+
+/// A pill choice (Antumi `.property-chip`): the new-task dialog's
+/// fields, the search box's tabs;
+/// `selected` fills it.
+pub(crate) fn chip(
+    label: String,
+    selected: impl Fn() -> bool + Clone + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let (edge, fill, ink) = (selected.clone(), selected.clone(), selected);
+    view()
+        .h(px(32.0))
+        .px(px(12.0))
+        .justify_center()
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || {
+            if edge() {
+                token("border-2")()
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if fill() {
+                token("fill-2")()
+            } else {
+                token("surface")()
+            }
+        })
+        .hover(|s| s.bg(token("fill")))
+        .label(label.clone())
+        .on_press(on_press)
+        .child(text(label).text_size(px(13.0)).text_color(move || {
+            if ink() {
+                theme().foreground
+            } else {
+                token("text-muted")()
+            }
+        }))
+}

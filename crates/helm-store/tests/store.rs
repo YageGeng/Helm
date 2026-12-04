@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use helm_protocol::core::UpdateTask;
+use helm_protocol::model::{NewTask, TaskId, TaskStatus};
 use helm_store::{
     ConversationKind, ConversationStatus, NewChatItem, NewConversation,
     NewProject, Store, StoreError,
@@ -38,10 +40,6 @@ async fn projects_and_conversations_round_trip() {
         })
         .await
         .unwrap();
-    store
-        .set_project_settings(&project.id, &json!({ "worktrees": true }))
-        .await
-        .unwrap();
 
     let first = store
         .create_conversation(
@@ -73,40 +71,24 @@ async fn projects_and_conversations_round_trip() {
         .await
         .unwrap();
     store.set_acp_session(&first.id, "sess-1").await.unwrap();
-    store.pin_conversation(&second.id, true).await.unwrap();
 
     // Reopening reads what was written, so migrations are idempotent too.
     store.close().await;
     let store = Store::open(&path).await.unwrap();
     let project = store.project(&project.id).await.unwrap().unwrap();
-    assert_eq!(project.settings, json!({ "worktrees": true }));
     assert_eq!(project.color.as_deref(), Some("terracotta"));
 
     let listed = store.list_conversations(Some(&project.id)).await.unwrap();
-    let ids: Vec<_> = listed.iter().map(|c| c.id.clone()).collect();
-    assert_eq!(
-        ids,
-        vec![second.id.clone(), first.id.clone()],
-        "pinned first"
-    );
-    let first = &listed[1];
+    assert_eq!(listed.len(), 2);
+    let find = |id| listed.iter().find(|c| &c.id == id).unwrap();
+    let (first, second) = (find(&first.id), find(&second.id));
     assert_eq!(first.status, ConversationStatus::Running);
     assert_eq!(first.acp_session_id.as_deref(), Some("sess-1"));
-    assert_eq!(listed[0].parent_id.as_ref(), Some(&first.id));
-
-    store.archive_conversation(&second.id, true).await.unwrap();
-    assert_eq!(
-        store
-            .list_conversations(Some(&project.id))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(second.parent_id.as_ref(), Some(&first.id));
     assert!(store.list_conversations(None).await.unwrap().is_empty());
 
     let missing = store
-        .rename_conversation(&helm_store::ConversationId::random(), "x")
+        .set_acp_session(&helm_store::ConversationId::random(), "x")
         .await;
     assert!(matches!(missing, Err(StoreError::NotFound(_))));
 }
@@ -185,50 +167,6 @@ async fn concurrent_appends_get_distinct_seqs() {
 }
 
 #[tokio::test]
-async fn deleting_a_project_removes_its_conversations_and_items() {
-    let (store, _) = open("cascade").await;
-    let project = store
-        .create_project(NewProject {
-            path: "/work/gone".into(),
-            name: "gone".into(),
-            color: None,
-        })
-        .await
-        .unwrap();
-    let conversation = store
-        .create_conversation(
-            NewConversation::builder()
-                .kind(ConversationKind::Chat)
-                .project_id(project.id.clone())
-                .agent_id("codex-acp")
-                .build(),
-        )
-        .await
-        .unwrap();
-    store
-        .append_chat_item(&conversation.id, message("hi"))
-        .await
-        .unwrap();
-
-    store.delete_project(&project.id).await.unwrap();
-    assert!(
-        store
-            .conversation(&conversation.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .chat_items_after(&conversation.id, 0, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(store.list_projects().await.unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn items_update_in_place_and_active_turns_are_interrupted() {
     let (store, _) = open("update-interrupt").await;
     let conversation = store
@@ -283,4 +221,118 @@ async fn items_update_in_place_and_active_turns_are_interrupted() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A project to hold tasks.
+async fn project(store: &Store) -> helm_store::Project {
+    store
+        .create_project(NewProject {
+            path: "/work/tasks".into(),
+            name: "tasks".into(),
+            color: None,
+        })
+        .await
+        .expect("project")
+}
+
+/// A pending task titled `title` in `project`, depending on `depends_on`.
+fn new_task(
+    project: &helm_store::Project,
+    title: &str,
+    depends_on: Vec<TaskId>,
+) -> NewTask {
+    NewTask::builder()
+        .project_id(project.id.clone())
+        .title(title)
+        .agent_id("codex-acp")
+        .depends_on(depends_on)
+        .build()
+}
+
+#[tokio::test]
+async fn tasks_update_only_what_is_given_and_know_their_dependents() {
+    let (store, _) = open("tasks").await;
+    let project = project(&store).await;
+    let first = store
+        .create_task(new_task(&project, "first", Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(first.status, TaskStatus::Pending);
+    let second = store
+        .create_task(new_task(&project, "second", vec![first.id.clone()]))
+        .await
+        .unwrap();
+
+    let updated = store
+        .update_task(
+            &UpdateTask::builder()
+                .id(first.id.clone())
+                .body("details".to_owned())
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (updated.title.as_str(), updated.body.as_str()),
+        ("first", "details"),
+        "an absent field stays"
+    );
+    assert_eq!(updated.agent_id, "codex-acp");
+
+    assert!(store.task_has_dependents(&first.id).await.unwrap());
+    assert!(!store.task_has_dependents(&second.id).await.unwrap());
+    let cleared = store
+        .update_task(
+            &UpdateTask::builder()
+                .id(second.id.clone())
+                .depends_on(Vec::new())
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert!(cleared.depends_on.is_empty());
+    assert!(!store.task_has_dependents(&first.id).await.unwrap());
+
+    store.delete_task(&first.id).await.unwrap();
+    assert!(store.task(&first.id).await.unwrap().is_none());
+    assert!(matches!(
+        store.delete_task(&first.id).await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn only_a_pending_task_starts_and_a_refused_start_writes_nothing() {
+    let (store, _) = open("task-start").await;
+    let project = project(&store).await;
+    let task = store
+        .create_task(new_task(&project, "work", Vec::new()))
+        .await
+        .unwrap();
+    let conversation = || {
+        NewConversation::builder()
+            .kind(ConversationKind::Task)
+            .project_id(project.id.clone())
+            .agent_id("codex-acp")
+            .build()
+    };
+    let (started, run) = store
+        .start_task(&task.id, conversation(), "/wt/work", "helm/work", "abc")
+        .await
+        .unwrap();
+    assert_eq!(started.status, TaskStatus::Running);
+    assert_eq!(started.conversation_id.as_ref(), Some(&run.id));
+    assert_eq!(started.start_commit.as_deref(), Some("abc"));
+    assert_eq!(run.worktree.as_deref(), Some("/wt/work"));
+    assert_eq!(run.branch.as_deref(), Some("helm/work"));
+
+    let again = store
+        .start_task(&task.id, conversation(), "/wt/other", "helm/x", "def")
+        .await;
+    assert!(matches!(again, Err(StoreError::NotFound(_))));
+    let conversations =
+        store.list_conversations(Some(&project.id)).await.unwrap();
+    assert_eq!(conversations.len(), 1, "the refused start was rolled back");
+    let task = store.existing_task(&task.id).await.unwrap();
+    assert_eq!(task.start_commit.as_deref(), Some("abc"));
 }

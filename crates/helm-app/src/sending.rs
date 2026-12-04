@@ -9,7 +9,8 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
-use crate::{Icon, PAGE_READING, SMALL, Workspace, token, ui};
+use crate::chat::ChatPane;
+use crate::{Icon, PAGE_READING, SMALL, token, ui};
 
 /// A row of the send card, inverted on the dark card.
 fn small_button(
@@ -27,12 +28,12 @@ fn small_button(
         .child(text(t!(caption)).text_size(px(13.0)))
 }
 
-impl Workspace {
+impl ChatPane {
     /// Loads `id`'s queued messages.
     pub(crate) fn load_queue(self, id: ConversationId) {
         self.queue.set(None);
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             match client
@@ -80,8 +81,8 @@ impl Workspace {
         let Some(conversation_id) = self.open_id_untracked() else {
             return;
         };
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             if let Err(error) = client
@@ -103,8 +104,8 @@ impl Workspace {
         let Some(conversation_id) = self.open_id_untracked() else {
             return;
         };
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             if let Err(error) = client

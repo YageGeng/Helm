@@ -2,46 +2,19 @@
 //! connects, lists conversations by project and every control does what
 //! it says.
 
+mod common;
+
 use std::time::Duration;
 
-use helm_client::CoreClient;
-use helm_core::CoreServer;
-use helm_protocol::HelmPaths;
-use helm_protocol::core::ClientKind;
 use helm_protocol::model::{ConversationKind, NewConversation, NewProject};
-use helm_store::Store;
-use nsh_core::element::Root;
-use nsh_core::prelude::{Size, px};
-use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
 
 /// How long the shell may take to connect and load.
 const LOAD: Duration = Duration::from_secs(10);
 
 /// Serves a core in a fresh home holding one project with one
-/// conversation, and returns the runtime it runs on and the home.
-fn seeded_core() -> (tokio::runtime::Runtime, HelmPaths) {
-    let runtime = tokio::runtime::Runtime::new().expect("runtime starts");
-    let home = std::env::temp_dir()
-        .join(format!("helm-app-shell-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    let paths = HelmPaths::new(home);
-    let core_paths = paths.clone();
-    runtime.block_on(async move {
-        let server = CoreServer::bind(&core_paths, "test")
-            .await
-            .expect("core binds");
-        let store = Store::open(&core_paths.database())
-            .await
-            .expect("store opens");
-        tokio::spawn(server.run(store, std::future::pending()));
-
-        let bytes = std::fs::read(core_paths.core_file()).expect("core.json");
-        let endpoint =
-            serde_json::from_slice(&bytes).expect("core.json parses");
-        let (client, _) = CoreClient::connect(&endpoint, ClientKind::Desktop)
-            .await
-            .expect("seed client connects");
+/// conversation.
+fn seeded_core() -> common::Served {
+    common::serve("shell", async |client, _| {
         let project = client
             .call(NewProject {
                 path: "/work/helm".into(),
@@ -61,26 +34,14 @@ fn seeded_core() -> (tokio::runtime::Runtime, HelmPaths) {
             )
             .await
             .expect("conversation created");
-    });
-    (runtime, paths)
+    })
 }
 
 #[test]
 fn shell_controls_work_against_a_real_core() {
-    let (_runtime, paths) = seeded_core();
-    // SAFETY: set before the app starts and before any other thread of
-    // this test reads the environment; this file holds one test.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var(helm_protocol::HOME_ENV, paths.home());
-    }
-
-    let mut app =
-        Headless::start(EngineConfig::new(Root::of::<helm_app::App>()))
-            .expect("app starts headless");
+    let served = seeded_core();
     // Wide enough for the sidebar, the page header and the right panel.
-    app.set_viewport(Size::new(px(1280.0), px(800.0)))
-        .expect("viewport set");
+    let mut app = common::start_app(&served);
     app.wait_for_within("text:helm", LOAD)
         .expect("project group shown");
     app.wait_for("text:修复订单列表分页")

@@ -72,6 +72,14 @@ pub(crate) struct OpenShell {
     cwd: String,
 }
 
+/// The file open in the editor and the folder it was read from, so a
+/// save writes back where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OpenFile {
+    dir: WorkDir,
+    file: FileText,
+}
+
 /// What the file, terminal and Git tabs hold.
 #[derive(Clone, Copy, TypedBuilder)]
 pub(crate) struct Bench {
@@ -79,13 +87,13 @@ pub(crate) struct Bench {
     pub(crate) tab: Signal<PanelTab>,
     /// The folder's files.
     #[builder(default = signal(Vec::new()))]
-    files: Signal<Vec<String>>,
+    pub(crate) files: Signal<Vec<String>>,
     /// What the file list is narrowed by.
     #[builder(default = signal(String::new()))]
     filter: Signal<String>,
     /// The file open in the editor, as last read or saved.
     #[builder(default = signal(None))]
-    file: Signal<Option<FileText>>,
+    file: Signal<Option<OpenFile>>,
     /// The editor's text.
     #[builder(default = signal(String::new()))]
     draft: Signal<String>,
@@ -140,17 +148,60 @@ impl Workspace {
         })
     }
 
-    /// Reloads the open tab's data when the panel, tab or folder changes.
+    /// Reloads the open tab's data when the panel, tab or folder changes,
+    /// and closes the editor when the folder changes under it.
     pub(crate) fn watch_workbench(self) {
+        // A memo, so changes to other tasks or conversations that leave the
+        // folder as it was do not reload anything.
+        let folder = computed(move || self.work_dir());
         effect(move || {
             let tab = self.bench.tab.get();
-            let dir = self.work_dir().filter(|_| self.inspector_open.get());
+            let dir = folder.get().filter(|_| self.inspector_open.get());
             match (tab, dir) {
                 (PanelTab::Files, Some(dir)) => self.load_files(dir),
                 (PanelTab::Git, Some(dir)) => self.load_git(dir),
                 _ => {}
             }
         });
+        effect(move || {
+            let dir = folder.get();
+            let elsewhere = self.bench.file.with_untracked(|open| {
+                open.as_ref()
+                    .is_some_and(|open| Some(&open.dir) != dir.as_ref())
+            });
+            if elsewhere {
+                tracing::info!("folder changed, closing the open file");
+                self.bench.file.set(None);
+            }
+        });
+    }
+
+    /// Whether `dir` is still the folder the panel acts in, for replies
+    /// that arrive after the user moved on.
+    fn still_in(self, dir: &WorkDir) -> bool {
+        self.work_dir().as_ref() == Some(dir)
+    }
+
+    /// Whether the editor holds edits not yet saved.
+    fn unsaved(self) -> bool {
+        self.bench.file.with(|open| {
+            open.as_ref().is_some_and(|open| {
+                self.bench.draft.with(|draft| *draft != open.file.text)
+            })
+        })
+    }
+
+    /// Closes the editor unless it holds unsaved edits, which it keeps
+    /// and says so; whether it closed.
+    fn leave_file(self) -> bool {
+        if untracked(|| self.unsaved()) {
+            tracing::info!("kept the editor open: it has unsaved edits");
+            self.inspector_note
+                .set(Some(t!("有未保存的修改，请先保存").to_owned()));
+            return false;
+        }
+        self.bench.file.set(None);
+        true
     }
 
     /// Runs `request` against the core; a refusal goes to the panel's
@@ -163,71 +214,86 @@ impl Workspace {
         M: helm_protocol::core::CoreMethod + 'static,
         M::Result: 'static,
     {
-        self.task(async move {
-            let Some(client) = self.client() else {
-                return;
-            };
-            match client.call(request).await {
-                Ok(result) => done(self, result),
-                Err(error) => {
-                    tracing::warn!("{} failed: {}", M::NAME, error);
-                    self.inspector_note.set(Some(Self::shown_error(error)));
-                }
+        self.request(request, self.inspector_note, done);
+    }
+
+    /// Lists the folder's files.
+    pub(crate) fn load_files(self, dir: WorkDir) {
+        let asked = dir.clone();
+        self.bench_call(ListDirFiles { dir }, move |workspace, files| {
+            if workspace.still_in(&asked) {
+                workspace.bench.files.set(files);
             }
         });
     }
 
-    /// Lists the folder's files.
-    fn load_files(self, dir: WorkDir) {
-        self.bench_call(ListDirFiles { dir }, |workspace, files| {
-            workspace.bench.files.set(files);
-        });
-    }
-
-    /// Opens `path` in the editor.
-    fn open_file(self, path: String) {
+    /// Opens `path` in the editor, unless the open file has unsaved edits.
+    pub(crate) fn open_file(self, path: String) {
         let Some(dir) = self.work_dir() else {
             return;
         };
         self.inspector_note.set(None);
-        self.bench_call(ReadFile { dir, path }, |workspace, file| {
+        if !self.leave_file() {
+            return;
+        }
+        let asked = dir.clone();
+        self.bench_call(ReadFile { dir, path }, move |workspace, file| {
+            if !workspace.still_in(&asked) {
+                tracing::info!("dropped {}: the folder changed", file.path);
+                return;
+            }
             workspace.bench.draft.set(file.text.clone());
             workspace.bench.preview.set(false);
-            workspace.bench.file.set(Some(file));
+            workspace
+                .bench
+                .file
+                .set(Some(OpenFile { dir: asked, file }));
         });
     }
 
-    /// Writes the editor's text back.
+    /// Writes the editor's text back to the folder the file came from.
     fn save_file(self) {
-        let (Some(dir), Some(file)) =
-            (self.work_dir(), self.bench.file.get_untracked())
-        else {
+        let Some(open) = self.bench.file.get_untracked() else {
             return;
         };
         let text = self.bench.draft.get_untracked();
-        let saved = FileText {
-            path: file.path.clone(),
-            text: text.clone(),
+        let saved = OpenFile {
+            dir: open.dir.clone(),
+            file: FileText {
+                path: open.file.path.clone(),
+                text: text.clone(),
+            },
         };
         self.bench_call(
             WriteFile {
-                dir,
-                path: file.path,
+                dir: open.dir,
+                path: open.file.path,
                 text,
             },
             move |workspace, _| {
                 workspace
                     .inspector_note
-                    .set(Some(t!("已保存 %{path}", path = saved.path)));
-                workspace.bench.file.set(Some(saved));
+                    .set(Some(t!("已保存 %{path}", path = saved.file.path)));
+                // Only the same file, still open, takes the saved text.
+                workspace.bench.file.update(|open| {
+                    if let Some(open) = open.as_mut().filter(|open| {
+                        open.dir == saved.dir
+                            && open.file.path == saved.file.path
+                    }) {
+                        *open = saved;
+                    }
+                });
             },
         );
     }
 
     /// Loads the folder's git state.
     fn load_git(self, dir: WorkDir) {
-        self.bench_call(GetGitStatus { dir }, |workspace, status| {
-            workspace.bench.git.set(Some(status));
+        let asked = dir.clone();
+        self.bench_call(GetGitStatus { dir }, move |workspace, status| {
+            if workspace.still_in(&asked) {
+                workspace.bench.git.set(Some(status));
+            }
         });
     }
 
@@ -244,6 +310,13 @@ impl Workspace {
                 message,
             },
             move |workspace, committed| {
+                if !workspace.still_in(&dir) {
+                    tracing::info!(
+                        "committed {} in a folder left",
+                        committed.commit
+                    );
+                    return;
+                }
                 let short: String = committed.commit.chars().take(7).collect();
                 workspace
                     .inspector_note
@@ -268,6 +341,23 @@ impl Workspace {
             rows: 24,
         };
         self.bench_call(request, move |workspace, opened| {
+            // A second press or a folder change while it opened: keep the
+            // shell already there and close this one.
+            if workspace.bench.shell.with_untracked(Option::is_some)
+                || !workspace.still_in(&dir)
+            {
+                tracing::info!(
+                    "closing terminal {}: not wanted any more",
+                    opened.terminal_id
+                );
+                workspace.bench_call(
+                    CloseTerminal {
+                        terminal_id: opened.terminal_id,
+                    },
+                    |_, _| {},
+                );
+                return;
+            }
             tracing::info!(
                 "terminal {} opened in {}",
                 opened.terminal_id,
@@ -332,14 +422,7 @@ impl Workspace {
         }
         self.bench.log.with(|log| {
             log.push_str(&output.data);
-            if log.len() > TERMINAL_LOG_BYTES {
-                // Drop the oldest output, at a character boundary.
-                let cut = log.len() - TERMINAL_LOG_BYTES;
-                let at = (cut..log.len())
-                    .find(|&at| log.is_char_boundary(at))
-                    .unwrap_or(0);
-                log.drain(..at);
-            }
+            trim_log(log, TERMINAL_LOG_BYTES);
         });
         let live = self.bench.live.with(|live| *live);
         if let Some(api) = live.and_then(|view| view.api::<TerminalApi>()) {
@@ -482,15 +565,27 @@ impl Workspace {
 
     /// The filter and the matching files (Antumi `.files-panel`).
     fn file_list(self) -> impl IntoElement {
-        let shown = move || {
-            let filter = self.bench.filter.get().to_lowercase();
+        // Lowercased once per load, not on every keystroke of the filter.
+        let lowered = computed(move || {
             self.bench.files.with(|files| {
                 files
                     .iter()
-                    .filter(|path| path.to_lowercase().contains(&filter))
-                    .take(SHOWN_FILES)
-                    .cloned()
+                    .map(|path| path.to_lowercase())
                     .collect::<Vec<_>>()
+            })
+        });
+        let shown = move || {
+            let filter = self.bench.filter.get().to_lowercase();
+            self.bench.files.with(|files| {
+                lowered.with(|lowered| {
+                    files
+                        .iter()
+                        .zip(lowered)
+                        .filter(|(_, lower)| lower.contains(&filter))
+                        .take(SHOWN_FILES)
+                        .map(|(path, _)| path.clone())
+                        .collect::<Vec<_>>()
+                })
             })
         };
         view()
@@ -567,19 +662,14 @@ impl Workspace {
     fn file_editor(self) -> impl IntoElement {
         let path = move || {
             self.bench.file.with(|f| {
-                f.as_ref().map(|f| f.path.clone()).unwrap_or_default()
+                f.as_ref().map(|f| f.file.path.clone()).unwrap_or_default()
             })
         };
         let markdown = move || {
             let path = path().to_lowercase();
             path.ends_with(".md") || path.ends_with(".markdown")
         };
-        let changed = move || {
-            self.bench.file.with(|f| {
-                f.as_ref()
-                    .is_some_and(|f| self.bench.draft.with(|d| *d != f.text))
-            })
-        };
+        let changed = move || self.unsaved();
         view()
             .flex_1()
             .gap(px(6.0))
@@ -592,7 +682,9 @@ impl Workspace {
                         Icon::ArrowLeft,
                         t!("返回文件列表"),
                         24.0,
-                        move || self.bench.file.set(None),
+                        move || {
+                            self.leave_file();
+                        },
                     ))
                     .child(
                         text(path)
@@ -872,9 +964,7 @@ impl Workspace {
                                 })
                             },
                             |file| file.path.clone(),
-                            move |file, _| {
-                                self.file_row(file.get_untracked(), false)
-                            },
+                            move |file, _| self.file_row(file, false),
                         ),
                     )))
                     .child(
@@ -934,5 +1024,42 @@ impl Workspace {
             },
         )
         .otherwise(Self::no_folder)
+    }
+}
+
+/// Keeps the newest `cap` bytes of `log`, cut at a character boundary.
+/// It trims only once the log passes twice the cap, so a full log is not
+/// shifted on every chunk.
+fn trim_log(log: &mut String, cap: usize) {
+    if log.len() <= cap.saturating_mul(2) {
+        return;
+    }
+    let cut = log.len() - cap;
+    let at = (cut..log.len())
+        .find(|&at| log.is_char_boundary(at))
+        .unwrap_or(log.len());
+    log.drain(..at);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_log;
+
+    #[test]
+    fn log_trims_past_twice_the_cap_back_to_the_cap() {
+        let mut log = "a".repeat(20);
+        trim_log(&mut log, 10);
+        assert_eq!(log, "a".repeat(20), "at twice the cap it is kept");
+        log.push('b');
+        trim_log(&mut log, 10);
+        assert_eq!(log, format!("{}b", "a".repeat(9)));
+    }
+
+    #[test]
+    fn log_trims_at_a_character_boundary() {
+        // Each "é" is two bytes; the cut falls inside one and moves past it.
+        let mut log = "é".repeat(11);
+        trim_log(&mut log, 9);
+        assert_eq!(log, "é".repeat(4));
     }
 }

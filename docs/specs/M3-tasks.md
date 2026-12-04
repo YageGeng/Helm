@@ -12,7 +12,7 @@
 | 3.4 | 文件面板（编辑 + Markdown 预览）、终端面板（helm-terminal）、Git 面板 | 无头测试 + 虚拟会话截图 |
 | 3.5 | 分屏（两列会话）、⌘K 搜索、可自定义快捷键 | 无头测试 |
 
-本文件先详细写 3.1，后面几步动手前再补。
+本文件先详细写 3.1，后面几步动手前再补（3.5 见 §6）。
 
 ## 2. 任务模型（3.1）
 
@@ -199,3 +199,77 @@ core 的相关方法都带 `WorkDir {task_id?, project_id?}`，由 core 解析�
 - core：`git.status {dir}` 返回当前分支、相对上游的 ahead/behind、改动文件（复用 3.3 的解析）；`git.commit {dir, message}` 先 `git add -A` 再提交（提交信息为空拒绝）。
 - app：分支名、改动列表、提交信息输入框和「提交」按钮。
 - `shortcut:` 不做 push、pull、切分支、合并；需要时在终端里做。
+
+## 6. 分屏、⌘K 搜索、快捷键（3.5）
+
+> 2026-12-04 决定：快捷键只做固定的默认按键，不做自定义（优先级低，以后需要再加）。
+
+参考 Antumi 的 `conversation-split.ts`、`search-palette.ts`、`shared/keyboard-shortcuts.ts`、`panel-shortcuts.ts`、`KeyboardShortcutSettings.tsx`。纯 app 改动，core 和协议不变。
+
+### 6.1 先拆出 `ChatPane`
+
+现在聊天相关的状态（`chat`、`config`、`queue`、`images`、`mentions`、`send_card`、`picker`、`draft`、`notice`）都直接放在 `Workspace` 上，只够一个会话用。改成：
+
+- `ChatPane`（`Copy`，全是 signal）：`conversation: Signal<Option<ConversationId>>` 加上面这些字段，再持有 `Workspace`。`chat.rs`、`sending.rs`、`images.rs`、`mentions.rs`、`settings.rs` 里的聊天方法从 `impl Workspace` 挪到 `impl ChatPane`，方法签名基本不变。
+- `Workspace` 持有两个固定的 pane：`panes: [ChatPane; 2]`，加 `split: Signal<Option<[ConversationId; 2]>>` 和 `focused: Signal<usize>`。不分屏时只用 `panes[0]`。
+- core 推来的 `chat.item`、队列、配置等通知，按会话 id 发给正在显示它的 pane（可能两个都不是）。
+- 只是挪代码、不改行为，先跑通现有测试再加分屏。
+
+### 6.2 分屏
+
+规则照搬 `conversation-split.ts`，写成纯函数（`split.rs`），有单元测试：
+
+- 只有普通会话（`kind = chat`）能分屏；任务会话不行。
+- **选会话**：选的是两列之一，就聚焦它；选别的会话，替换当前聚焦的那一列（像编辑器的标签页）；离开会话页（看板、任务等），分屏收起。
+- **在旁边打开**：只有一列时放到右边；已有两列时替换另一列。入口是侧栏会话行悬停出现的「在旁边打开」按钮。Antumi 还支持 Ctrl+点击和右键菜单，nsh 拿不到点击的修饰键，右键在测试里也模拟不了，所以先不做。
+- **关闭一列**：剩下的那列回到单列。
+- **Ctrl+\\**：在会话页切换分屏。没有分屏时，恢复上次的两列（另一列还在的话），否则把最近更新的另一个普通会话放在右边；已经分屏就收起，留下聚焦的那列。上次的两列只记在内存里。
+- **Ctrl+1 / Ctrl+2**：聚焦左列 / 右列，焦点进到那列的输入框。
+- 布局：两列等宽，中间用 nsh `h_resizable` 可拖动。每列有自己的页头（带关闭按钮）、聊天流和输入框；聚焦的列页头用强调色细线标出。右侧面板跟着聚焦的列走。
+
+### 6.3 ⌘K 搜索
+
+- Ctrl+K 打开居中弹窗，里面是 nsh-base 的 `Command`，设成 `filterable(false)`，排序由我们自己做。
+- 分类标签：全部 / 会话 / 任务 / 文件。「全部」每类最多 5 条，单选一类最多 50 条。
+- 打分照搬 `matchScore`：任何一个词不包含就是 0 分；整个查询是开头 3 分；某个词的开头 2 分；只是包含 1 分。项目名匹配减 0.5。任务的短 id 完全匹配算 3 分。分类按各自最高分排序，回车打开最可能的那个。
+- 没输入时显示最近 8 条：普通会话和未完成的任务，按更新时间排序。
+- 文件：当前工作目录（同 §5，复用 `fs.list`）里的文件，选中后在右侧面板的「文件」标签打开。没有工作目录就不显示这一类。
+- `shortcut:` 不搜聊天内容。Antumi 靠 core 的全文索引，Helm 没有，以后加 FTS 时再补。智能体一类留到 M5 有「我的智能体」时再加。
+
+### 6.4 快捷键
+
+动作表（Linux 上 `mod` 是 Ctrl，默认值照搬 Antumi）：
+
+| 动作 | 默认 |
+|---|---|
+| 搜索 | `mod+k` |
+| 新建任务 | `mod+n` |
+| 切换侧栏 | `mod+b` |
+| 切换分屏 | `mod+\` |
+| 聚焦左列 / 右列 | `mod+1` / `mod+2` |
+| 文件面板 | `mod+e` |
+| 终端面板 | ``mod+` `` |
+| Git 面板 | `mod+g` |
+
+- 绑定用 nsh 的 `on_key`（`KeyScope::App`），app 启动时在根组件里绑定一次。
+- 面板三个键：右侧面板没开或不在那个标签，就打开到那个标签；已经在那个标签上，就关闭。
+- 有弹窗（新建任务、⌘K）时不响应应用快捷键，和 Antumi 一样。
+- 侧栏、⌘K 弹窗、分屏按钮的提示文字里带上按键（如「搜索 · Ctrl+K」），按键显示用 nsh 的 `Shortcut::label`。
+- `shortcut:` 不能自定义按键。以后要做时：设置页 + nsh `storage` 保存 + `on_key_down` 加 `capture_keys(All)` 录制（录制时暂停应用快捷键），和 Antumi 一样。
+
+### 6.5 测试
+
+- `split.rs`：选择、在旁边打开、关闭、恢复的规则单元测试（纯函数，不需要引擎）。
+- 搜索打分：`matchScore` 和分区排序的单元测试。
+- 无头测试（真实 core，会话不需要真的跑 Agent）：
+  - Ctrl+K 打开搜索，输入后回车打开会话；切到「任务」分类打开任务。
+  - 「在旁边打开」出现两列；Ctrl+2 聚焦右列，在右列发消息时只有右列的输入框清空；关闭一列回到单列；Ctrl+\\ 恢复。
+  - 快捷键：Ctrl+B 收起侧栏、Ctrl+E / Ctrl+G 打开和关闭右侧面板的标签、Ctrl+N 打开新建任务；新建任务弹窗打开时 Ctrl+K 不生效。
+- 收尾：虚拟会话里截图对比 Antumi 的分屏和搜索弹窗。
+
+### 6.6 顺序
+
+1. 拆 `ChatPane`（行为不变，现有测试全过）。
+2. 快捷键（固定默认按键）。
+3. ⌘K 搜索。
+4. 分屏。

@@ -35,7 +35,8 @@ impl<'a> ProjectFiles<'a> {
     /// Where relative `path` is, refusing anything that leaves the root:
     /// absolute paths, `..`, and symlinks pointing out. `existing` says
     /// whether the file itself must exist (a read) or only its folder (a
-    /// write).
+    /// write). A write to an existing path, a symlink included, is checked
+    /// where it resolves, since writing follows a symlink.
     fn inside(&self, path: &str, existing: bool) -> Result<PathBuf, String> {
         let relative = Path::new(path);
         let plain = relative
@@ -48,7 +49,7 @@ impl<'a> ProjectFiles<'a> {
             format!("cannot open {}: {error}", self.root.display())
         })?;
         let full = root.join(relative);
-        let checked = if existing {
+        let checked = if existing || full.symlink_metadata().is_ok() {
             full.canonicalize()
         } else {
             full.parent()
@@ -97,15 +98,23 @@ impl<'a> ProjectFiles<'a> {
         let output = Command::new("git")
             .arg("-C")
             .arg(self.root)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ])
             .output()
             .ok()?;
         if !output.status.success() {
             return None;
         }
+        // `-z` keeps non-ASCII names unquoted.
         Some(
             String::from_utf8_lossy(&output.stdout)
-                .lines()
+                .split('\0')
+                .filter(|path| !path.is_empty())
                 .map(str::to_owned)
                 .collect(),
         )
@@ -251,8 +260,32 @@ mod tests {
             assert!(files.read(outside, 100).is_err(), "{outside} was read");
         }
         assert!(files.write("../escape.txt", "x").is_err());
+        assert!(files.write("link.txt", "x").is_err(), "wrote through link");
+        assert_eq!(
+            std::fs::read_to_string(base.join("secret.txt")).expect("secret"),
+            "secret"
+        );
         assert!(files.read("src/a.txt", 2).is_err(), "size limit");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_lists_non_ascii_names_plainly() {
+        let root = std::env::temp_dir()
+            .join(format!("helm-files-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .expect("git runs");
+        assert!(status.success());
+        std::fs::write(root.join("文档.md"), "").expect("file");
+        let files = ProjectFiles::new(&root).git().expect("a repository");
+        assert_eq!(files, ["文档.md"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

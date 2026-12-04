@@ -4,21 +4,14 @@
 //!
 //! Needs the network (npx fetches the adapter) and a local Codex login.
 
+mod common;
+
 use std::time::Duration;
 
 use base64::Engine;
-use helm_client::CoreClient;
-use helm_core::CoreServer;
-use helm_daemon::Server;
-use helm_protocol::HelmPaths;
-use helm_protocol::core::{ClientKind, CoreEndpoint};
 use helm_protocol::model::{ConversationKind, NewConversation, NewProject};
-use helm_store::Store;
-use nsh_core::element::Root;
 use nsh_core::platform::Lifecycle;
-use nsh_core::prelude::{Size, px};
 use nsh_core::{PasteEvent, PastedFile};
-use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 /// Longest one agent turn may take.
@@ -35,43 +28,18 @@ const TURN_ENDS: &str = "text:/^完成/";
 
 /// Serves a daemon and a core in a fresh home holding one read-only Codex
 /// conversation in project folder `work`.
-fn serve() -> (tokio::runtime::Runtime, HelmPaths, std::path::PathBuf) {
-    let runtime = tokio::runtime::Runtime::new().expect("runtime starts");
-    let home = std::env::temp_dir()
-        .join(format!("helm-app-chat-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    let work = home.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("work dir");
-    std::fs::write(
-        work.join("src/lighthouse.txt"),
-        "The secret word is beacon.\n",
-    )
-    .expect("reference file");
-    let paths = HelmPaths::new(home);
-    let core_paths = paths.clone();
-    let project_path = work.clone();
-    runtime.block_on(async move {
-        let daemon = Server::bind(&core_paths.daemon_socket(), "test")
-            .await
-            .expect("daemon binds");
-        tokio::spawn(daemon.run(std::future::pending()));
-        let server = CoreServer::bind(&core_paths, "test")
-            .await
-            .expect("core binds");
-        let store = Store::open(&core_paths.database())
-            .await
-            .expect("store opens");
-        tokio::spawn(server.run(store, std::future::pending()));
-
-        let bytes = std::fs::read(core_paths.core_file()).expect("core.json");
-        let endpoint: CoreEndpoint =
-            serde_json::from_slice(&bytes).expect("core.json parses");
-        let (client, _) = CoreClient::connect(&endpoint, ClientKind::Desktop)
-            .await
-            .expect("seed client connects");
+fn serve() -> common::Served {
+    common::serve("chat", async |client, home| {
+        let work = home.join("work");
+        std::fs::create_dir_all(work.join("src")).expect("work dir");
+        std::fs::write(
+            work.join("src/lighthouse.txt"),
+            "The secret word is beacon.\n",
+        )
+        .expect("reference file");
         let project = client
             .call(NewProject {
-                path: project_path,
+                path: work,
                 name: "work".into(),
                 color: None,
             })
@@ -89,8 +57,7 @@ fn serve() -> (tokio::runtime::Runtime, HelmPaths, std::path::PathBuf) {
             )
             .await
             .expect("conversation created");
-    });
-    (runtime, paths, work)
+    })
 }
 
 /// Types `text` into the composer and sends it with return.
@@ -106,19 +73,10 @@ fn turns_ended(app: &Headless) -> usize {
 
 #[test]
 fn chat_page_runs_a_codex_conversation() {
-    let (_runtime, paths, work) = serve();
-    // SAFETY: set before the app starts and before any other thread of
-    // this test reads the environment; this file holds one test.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var(helm_protocol::HOME_ENV, paths.home());
-    }
-    let mut app =
-        Headless::start(EngineConfig::new(Root::of::<helm_app::App>()))
-            .expect("app starts headless");
-    // A desktop window, not the phone-sized default.
-    app.set_viewport(Size::new(px(1280.0), px(800.0)))
-        .expect("window sized");
+    let served = serve();
+    let paths = &served.paths;
+    let work = paths.home().join("work");
+    let mut app = common::start_app(&served);
     app.wait_for_within("text:聊天测试", LOAD)
         .expect("conversation listed");
     app.press("text:聊天测试").expect("conversation opened");

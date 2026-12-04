@@ -7,7 +7,8 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
-use crate::{PAGE_READING, Route, SMALL, Workspace, token};
+use crate::chat::ChatPane;
+use crate::{PAGE_READING, SMALL, token};
 
 /// The `@` word the draft ends with, without its `@` (and an opening
 /// quote); `None` when the draft does not end in one.
@@ -31,16 +32,16 @@ fn with_mention(draft: &str, path: &str) -> String {
     }
 }
 
-impl Workspace {
+impl ChatPane {
     /// Looks up candidates whenever the draft ends in an `@` word. Call
     /// once, under the app's owner.
     pub(crate) fn watch_mentions(self) {
         effect(move || {
             let draft = self.draft.get();
             let query = typed_mention(&draft).map(str::to_owned);
-            let project_id = match (query.as_ref(), self.route.get()) {
-                (Some(_), Route::Conversation(id)) => {
-                    self.conversations.with(|all| {
+            let project_id = match (query.as_ref(), self.conversation.get()) {
+                (Some(_), Some(id)) => {
+                    self.workspace.conversations.with(|all| {
                         all.iter()
                             .find(|c| c.id == id)
                             .and_then(|c| c.project_id.clone())
@@ -52,8 +53,8 @@ impl Workspace {
                 self.mentions.set(Vec::new());
                 return;
             };
-            self.task(async move {
-                let Some(client) = self.client() else {
+            self.workspace.task(async move {
+                let Some(client) = self.workspace.client() else {
                     return;
                 };
                 let list = ListFiles {

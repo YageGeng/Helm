@@ -8,7 +8,8 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
-use crate::{Icon, PAGE_READING, SMALL, Workspace, token};
+use crate::chat::ChatPane;
+use crate::{Icon, PAGE_READING, SMALL, token};
 
 /// The categories the composer shows, in order, with what screen readers
 /// call each picker.
@@ -27,13 +28,13 @@ fn chosen(option: &ConfigOption) -> String {
         .map_or_else(|| option.current.clone(), |choice| choice.name.clone())
 }
 
-impl Workspace {
+impl ChatPane {
     /// Loads what `id`'s agent offers, starting its session.
     pub(crate) fn load_config(self, id: ConversationId) {
         self.config.set(Vec::new());
         self.picker.set(None);
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             match client
@@ -42,11 +43,11 @@ impl Workspace {
                 })
                 .await
             {
-                Ok(options) => {
-                    if self.open_id_untracked().as_ref() == Some(&id) {
-                        self.config.set(options);
-                    }
+                // The column may show another conversation by now.
+                _ if self.open_id_untracked().as_ref() != Some(&id) => {
+                    tracing::info!("dropped the settings of {}: left", id);
                 }
+                Ok(options) => self.config.set(options),
                 Err(error) => {
                     tracing::warn!(
                         "loading the settings of {} failed: {}",
@@ -68,16 +69,25 @@ impl Workspace {
         let Some(conversation_id) = self.open_id_untracked() else {
             return;
         };
-        self.task(async move {
-            let Some(client) = self.client() else {
+        self.workspace.task(async move {
+            let Some(client) = self.workspace.client() else {
                 return;
             };
             let set = SetConfig {
-                conversation_id,
+                conversation_id: conversation_id.clone(),
                 config_id,
                 value,
             };
             match client.call(set).await {
+                // The column may show another conversation by now.
+                _ if self.open_id_untracked().as_ref()
+                    != Some(&conversation_id) =>
+                {
+                    tracing::info!(
+                        "dropped a setting change of {}: left",
+                        conversation_id
+                    );
+                }
                 Ok(options) => self.config.set(options),
                 Err(error) => {
                     tracing::warn!("changing a setting failed: {}", error);
@@ -204,20 +214,27 @@ impl Workspace {
                                         .choices
                                         .iter()
                                         .map(|choice| {
-                                            (
-                                                option.id.clone(),
-                                                option.current == choice.value,
-                                                choice.clone(),
-                                            )
+                                            (option.id.clone(), choice.clone())
                                         })
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default()
                         },
-                        |(id, _, choice)| format!("{id}/{}", choice.value),
+                        |(id, choice)| format!("{id}/{}", choice.value),
                         move |entry, _| {
-                            let (id, current, choice) = entry.get_untracked();
+                            let (id, choice) = entry.get_untracked();
                             let value = choice.value.clone();
+                            // The row stays while the choice is offered, so
+                            // the check mark follows the setting as it moves.
+                            let (setting, picked) = (id.clone(), value.clone());
+                            let current = move || {
+                                self.config.with(|options| {
+                                    options.iter().any(|option| {
+                                        option.id == setting
+                                            && option.current == picked
+                                    })
+                                })
+                            };
                             view()
                                 .px(px(8.0))
                                 .py(px(6.0))

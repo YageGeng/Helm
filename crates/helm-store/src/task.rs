@@ -2,7 +2,7 @@
 
 use helm_protocol::core::UpdateTask;
 use helm_protocol::model::{
-    ConversationId, NewTask, ProjectId, Task, TaskId, TaskStatus,
+    Conversation, NewConversation, NewTask, ProjectId, Task, TaskId, TaskStatus,
 };
 use sqlx::types::Json;
 
@@ -128,29 +128,67 @@ impl Store {
         task.ok_or_else(|| StoreError::NotFound(format!("task {id}")))
     }
 
-    /// Records a started task: its conversation, the commit its worktree
-    /// started from, and `running`.
+    /// Starts a pending task in one transaction: creates its conversation
+    /// working in `worktree` on `branch`, and records it with the commit
+    /// the worktree started from and `running`. `NotFound` when the task
+    /// is not pending (anymore); nothing is written then.
     pub async fn start_task(
         &self,
         id: &TaskId,
-        conversation_id: &ConversationId,
+        new: NewConversation,
+        worktree: &str,
+        branch: &str,
         start_commit: &str,
-    ) -> Result<Task, StoreError> {
+    ) -> Result<(Task, Conversation), StoreError> {
+        let mut transaction =
+            logged("starting a task", self.pool.begin().await)?;
+        let conversation = Self::insert_conversation(
+            &mut *transaction,
+            new,
+            Some((worktree, branch)),
+        )
+        .await?;
         let task: Option<Task> = logged(
             "starting a task",
             sqlx::query_as(
                 "UPDATE tasks SET status = 'running', conversation_id = ?,
                      start_commit = ?, updated_at = ?
-                 WHERE id = ? RETURNING *",
+                 WHERE id = ? AND status = 'pending' RETURNING *",
             )
-            .bind(conversation_id)
+            .bind(&conversation.id)
             .bind(start_commit)
             .bind(now_ms())
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await,
         )?;
-        task.ok_or_else(|| StoreError::NotFound(format!("task {id}")))
+        let Some(task) = task else {
+            // Dropping the transaction rolls the conversation back.
+            tracing::warn!("task {} is not pending, not started", id);
+            return Err(StoreError::NotFound(format!("pending task {id}")));
+        };
+        logged("committing a task start", transaction.commit().await)?;
+        tracing::info!("task {} runs in conversation {}", id, conversation.id);
+        Ok((task, conversation))
+    }
+
+    /// Whether any task depends on task `id`.
+    pub async fn task_has_dependents(
+        &self,
+        id: &TaskId,
+    ) -> Result<bool, StoreError> {
+        logged(
+            "finding a task's dependents",
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM tasks, json_each(tasks.depends_on)
+                     WHERE json_each.value = ?
+                 )",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await,
+        )
     }
 
     /// Deletes a task; its conversation stays.
