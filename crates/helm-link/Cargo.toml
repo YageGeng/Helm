@@ -1,0 +1,23 @@
+[package]
+name = "helm-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Cryptography
+blake2 = { workspace = true }
+snow = { workspace = true }
+
+# Errors and logging
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Serialization
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

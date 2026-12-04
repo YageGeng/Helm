@@ -1,0 +1,19 @@
+[package]
+name = "helm-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# UI framework
+nsh-base = { workspace = true }
+
+# Terminal emulation
+ghostty-vt = { workspace = true }
+
+# Errors and logging
+tracing = { workspace = true }

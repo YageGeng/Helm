@@ -1,0 +1,36 @@
+[package]
+name = "helm-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+helm-protocol = { workspace = true }
+
+# Async runtime
+futures = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
+tokio-util = { workspace = true }
+
+# Processes and terminals
+portable-pty = { workspace = true }
+rustix = { workspace = true }
+
+# Serialization
+serde_json = { workspace = true }
+typed-builder = { workspace = true }
+uuid = { workspace = true }
+
+# Errors and logging
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+helm-client = { workspace = true }
+
+# Errors and logging
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,10 @@
+{
+  "name": "Helm",
+  "id": "dev.helm.Helm",
+  "version": "1.0.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "theme": "themes/terracotta.json",
+  "appearance": "system"
+}

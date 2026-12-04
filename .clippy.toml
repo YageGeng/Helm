@@ -1,0 +1,16 @@
+# Clippy configuration — project-specific tuning
+# Docs: https://doc.rust-lang.org/clippy/configuration.html
+
+# This codebase has legitimate functions with many parameters
+# (async turn execution and factory builders pass many collaborating types)
+too-many-arguments-threshold = 6
+
+# Allow higher cognitive complexity — async turn execution is inherently complex
+cognitive-complexity-threshold = 25
+
+# Allow unwrap() in tests
+allow-unwrap-in-tests = true
+# Allow panic() in tests
+allow-panic-in-tests = true
+# Allow indexing/slicing in tests
+allow-indexing-slicing-in-tests = true

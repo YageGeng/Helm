@@ -1,0 +1,25 @@
+[package]
+name = "helm-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+helm-protocol = { workspace = true }
+
+# Async runtime
+futures = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync"] }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+
+# Serialization
+serde_json = { workspace = true }
+
+# Errors and logging
+thiserror = { workspace = true }
+tracing = { workspace = true }

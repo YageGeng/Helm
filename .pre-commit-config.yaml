@@ -1,0 +1,16 @@
+repos:
+  - repo: local
+    hooks:
+      - id: wesl-only
+        name: Shader sources must use WESL
+        language: fail
+        entry: Store shader sources in .wesl files and load them through Bevy.
+        files: '(?i)\.(wgsl|glsl|vert|frag|comp|geom|tesc|tese|hlsl|hlsli|metal|slang|spv)$'
+  - repo: https://github.com/Narsil/pre-commit-rust
+    rev: 2eed6366172ef2a5186e8785ec0e67243d7d73d0
+    hooks:
+      - id: fmt
+        name: "Rust (fmt)"
+      - id: clippy
+        name: "Rust (clippy)"
+        args: ["--tests", "--examples", "--", "-Dwarnings"]

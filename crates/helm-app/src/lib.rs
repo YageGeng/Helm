@@ -1,0 +1,977 @@
+//! Helm's desktop UI, written with nsh: the M1 shell (see
+//! `docs/specs/M1-core-shell.md`) in Antumi's layout. A title bar over a
+//! sidebar (collapsible to a rail, resizable), the page, an optional right
+//! panel and a status bar; projects and conversations come from the core.
+
+mod agents;
+mod board;
+mod chat;
+mod core_link;
+mod images;
+mod inspector;
+mod language;
+mod listing;
+mod mentions;
+mod palette;
+mod sending;
+mod settings;
+mod ui;
+mod workbench;
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use helm_client::CoreClient;
+use helm_protocol::core::{ListConversations, ListProjects};
+use helm_protocol::model::{
+    ChatItem, Conversation, ConversationId, ConversationKind, NewConversation,
+    NewProject, Project,
+};
+use nsh_base::theme;
+use nsh_base::{h_resizable, resizable_panel};
+use nsh_core::element::desktop::window as app_window;
+use nsh_core::element::{AdaptiveColor, ImageSrc};
+use nsh_core::prelude::*;
+use nsh_core::t;
+
+use crate::chat::PAGE_READING;
+use crate::core_link::CoreLink;
+use crate::language::Language;
+use crate::palette::{AppearanceCycle, Palette};
+
+/// Body text size (Antumi `--chat-font-size` default).
+const BODY: f32 = 14.0;
+/// Small text size, two points under the body.
+const SMALL: f32 = 12.0;
+/// Height of the sidebar's brand row and of page headers.
+const TITLE_BAR: f32 = 44.0;
+/// Status bar height.
+const STATUS_BAR: f32 = 30.0;
+/// Width of the collapsed sidebar.
+const RAIL: f32 = 56.0;
+
+/// The UI set a TSX entry may import from `helm/native`.
+#[native_module("helm/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+/// Returns a binding to one of the app's own theme tokens.
+///
+/// Every color the UI uses is in the palette files; a missing token is a
+/// bug in one of them, so it falls back to the foreground to stay visible.
+fn token(name: &'static str) -> impl Fn() -> AdaptiveColor + 'static {
+    move || theme().color(name).unwrap_or(theme().foreground)
+}
+
+/// A line icon from Antumi's set, drawn in the current text color.
+#[derive(Debug, Clone, Copy)]
+enum Icon {
+    Sidebar,
+    Plus,
+    Chat,
+    Board,
+    Dashboard,
+    Clock,
+    Squad,
+    Inspector,
+    Search,
+    Refresh,
+    Close,
+    ArrowLeft,
+    ChevronRight,
+    ChevronDown,
+    Branch,
+    Git,
+    Folder,
+    Terminal,
+    FileChanges,
+    Play,
+    Check,
+    Trash,
+    Book,
+    Pencil,
+    Globe,
+    Enter,
+    Gear,
+}
+
+impl Icon {
+    /// The icon's SVG.
+    fn markup(self) -> &'static str {
+        match self {
+            Self::Sidebar => include_str!("../icons/sidebar.svg"),
+            Self::Plus => include_str!("../icons/plus.svg"),
+            Self::Chat => include_str!("../icons/chat.svg"),
+            Self::Board => include_str!("../icons/board.svg"),
+            Self::Dashboard => include_str!("../icons/dashboard.svg"),
+            Self::Clock => include_str!("../icons/clock.svg"),
+            Self::Squad => include_str!("../icons/squad.svg"),
+            Self::Inspector => include_str!("../icons/inspector.svg"),
+            Self::Search => include_str!("../icons/search.svg"),
+            Self::Refresh => include_str!("../icons/refresh.svg"),
+            Self::Close => include_str!("../icons/close.svg"),
+            Self::ArrowLeft => include_str!("../icons/arrow-left.svg"),
+            Self::ChevronRight => include_str!("../icons/chevron-right.svg"),
+            Self::ChevronDown => include_str!("../icons/chevron-down.svg"),
+            Self::Branch => include_str!("../icons/branch.svg"),
+            Self::Git => include_str!("../icons/git.svg"),
+            Self::Folder => include_str!("../icons/folder.svg"),
+            Self::Terminal => include_str!("../icons/terminal.svg"),
+            Self::FileChanges => include_str!("../icons/file-changes.svg"),
+            Self::Play => include_str!("../icons/play.svg"),
+            Self::Check => include_str!("../icons/check.svg"),
+            Self::Trash => include_str!("../icons/trash.svg"),
+            Self::Book => include_str!("../icons/book.svg"),
+            Self::Pencil => include_str!("../icons/pencil.svg"),
+            Self::Globe => include_str!("../icons/globe.svg"),
+            Self::Enter => include_str!("../icons/enter.svg"),
+            Self::Gear => include_str!("../icons/gear.svg"),
+        }
+    }
+
+    /// The icon drawn `size` points square.
+    fn sized(self, size: f32) -> AnyElement {
+        svg(ImageSrc::svg_markup(self.markup()))
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .into_element()
+    }
+}
+
+impl IntoElement for Icon {
+    fn into_element(self) -> AnyElement {
+        self.sized(16.0)
+    }
+}
+
+/// What the page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Route {
+    #[default]
+    Overview,
+    Routines,
+    Agents,
+    Tasks,
+    Task(helm_protocol::model::TaskId),
+    Conversation(ConversationId),
+}
+
+impl Route {
+    /// The sidebar's fixed entries, in order.
+    const ENTRIES: [Self; 4] =
+        [Self::Overview, Self::Routines, Self::Agents, Self::Tasks];
+
+    /// The entry's name.
+    fn label(&self) -> String {
+        match self {
+            Self::Overview => t!("总览"),
+            Self::Routines => t!("定时"),
+            Self::Agents => t!("智能体"),
+            Self::Tasks => t!("任务"),
+            Self::Task(_) => t!("任务"),
+            Self::Conversation(_) => t!("会话"),
+        }
+    }
+
+    /// The entry's icon.
+    fn icon(&self) -> Icon {
+        match self {
+            Self::Overview => Icon::Dashboard,
+            Self::Routines => Icon::Clock,
+            Self::Agents => Icon::Squad,
+            Self::Tasks | Self::Task(_) => Icon::Board,
+            Self::Conversation(_) => Icon::Chat,
+        }
+    }
+}
+
+/// How the link to the core stands, for the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoreState {
+    Connecting,
+    Connected(String),
+    Failed(String),
+}
+
+/// The shell's state; every part of the UI reads and writes it.
+#[derive(Clone, Copy)]
+struct Workspace {
+    route: Signal<Route>,
+    sidebar_collapsed: Signal<bool>,
+    inspector_open: Signal<bool>,
+    palette: Signal<Palette>,
+    appearance: Signal<Appearance>,
+    language: Signal<Language>,
+    core: Signal<CoreState>,
+    projects: Signal<Vec<Project>>,
+    conversations: Signal<Vec<Conversation>>,
+    /// Conversations whose last turn ended unseen.
+    unread: Signal<HashSet<ConversationId>>,
+    /// Now, in Unix milliseconds, advanced each minute for relative times.
+    now: Signal<i64>,
+    /// The open conversation's chat items, by seq.
+    chat: Signal<Vec<ChatItem>>,
+    /// What the open conversation's agent offers to set.
+    config: Signal<Vec<helm_protocol::model::ConfigOption>>,
+    /// The open conversation's queued messages.
+    queue: Signal<Option<helm_protocol::core::QueueState>>,
+    /// Images pasted into the composer, to send with the draft.
+    images: Signal<Vec<helm_protocol::core::ImageInput>>,
+    /// The agents Helm knows, for new conversations.
+    agents: Signal<Vec<helm_protocol::core::AgentInfo>>,
+    /// The agent menu of "new conversation" is open.
+    agent_menu: Signal<bool>,
+    /// Files matching the `@` word being typed.
+    mentions: Signal<Vec<String>>,
+    /// The send card is open.
+    send_card: Signal<bool>,
+    /// The category whose picker is open.
+    picker: Signal<Option<String>>,
+    /// What the user is writing.
+    draft: Signal<String>,
+    /// Why the last request failed, shown above the composer.
+    notice: Signal<Option<String>>,
+    /// Every task, newest first.
+    tasks: Signal<Vec<helm_protocol::model::Task>>,
+    /// The board shows the cancelled column.
+    show_abandoned: Signal<bool>,
+    /// The new-task form is open.
+    task_form_open: Signal<bool>,
+    /// What the new-task form holds.
+    task_draft: Signal<board::TaskDraft>,
+    /// The inspected task's changed files.
+    changes: Signal<Option<helm_protocol::core::TaskChanges>>,
+    /// The diff open in the right panel.
+    file_diff: Signal<Option<helm_protocol::core::FileDiff>>,
+    /// The right panel's file, terminal and Git tabs.
+    bench: workbench::Bench,
+    /// Why the right panel has no changes to show.
+    inspector_note: Signal<Option<String>>,
+    /// Why the last task action failed, or what it did.
+    task_notice: Signal<Option<String>>,
+    /// The app's owner: tasks run under it, so a request outlives the
+    /// button that started it.
+    owner: Owner,
+    /// The connected client, once there is one.
+    client: Stored<Option<Rc<CoreClient>>>,
+    /// The runtime the connection runs on, kept for the app's life.
+    link: Stored<Option<CoreLink>>,
+}
+
+impl Workspace {
+    /// A shell showing the overview, not yet connected.
+    fn new() -> Self {
+        Self {
+            route: signal(Route::default()),
+            sidebar_collapsed: signal(false),
+            inspector_open: signal(false),
+            palette: signal(Palette::default()),
+            appearance: signal(Appearance::System),
+            language: signal(Language::default()),
+            core: signal(CoreState::Connecting),
+            projects: signal(Vec::new()),
+            conversations: signal(Vec::new()),
+            unread: signal(HashSet::new()),
+            now: signal(listing::now_ms()),
+            chat: signal(Vec::new()),
+            draft: signal(String::new()),
+            config: signal(Vec::new()),
+            picker: signal(None),
+            queue: signal(None),
+            send_card: signal(false),
+            mentions: signal(Vec::new()),
+            agents: signal(Vec::new()),
+            agent_menu: signal(false),
+            images: signal(Vec::new()),
+            notice: signal(None),
+            tasks: signal(Vec::new()),
+            show_abandoned: signal(false),
+            task_form_open: signal(false),
+            task_draft: signal(board::TaskDraft::builder().build()),
+            task_notice: signal(None),
+            changes: signal(None),
+            file_diff: signal(None),
+            inspector_note: signal(None),
+            bench: workbench::Bench::builder().build(),
+            owner: Owner::current(),
+            client: stored(None),
+            link: stored(None),
+        }
+    }
+
+    /// Connects to the core (starting it if needed) in the background,
+    /// then loads projects and conversations.
+    fn connect(self) {
+        self.task(async move {
+            let connected = match CoreLink::new() {
+                Ok(link) => {
+                    let client = link.connect().await;
+                    self.link.with(|slot| *slot = Some(link));
+                    client
+                }
+                Err(error) => Err(error),
+            };
+            match connected {
+                Ok((client, notifications)) => {
+                    tracing::info!(
+                        "shell connected to core {}",
+                        client.core().version
+                    );
+                    self.core.set(CoreState::Connected(
+                        client.core().version.clone(),
+                    ));
+                    self.client.with(|slot| *slot = Some(Rc::new(client)));
+                    self.listen(notifications);
+                    self.refresh().await;
+                    self.load_agents().await;
+                    self.load_tasks().await;
+                }
+                Err(error) => {
+                    tracing::error!("shell cannot reach the core: {}", error);
+                    self.core.set(CoreState::Failed(error.to_string()));
+                }
+            }
+        });
+    }
+
+    /// Runs `future` under the app's owner, not the current view's.
+    fn task(self, future: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| spawn(future));
+    }
+
+    /// The client, if connected.
+    fn client(self) -> Option<Rc<CoreClient>> {
+        self.client.with(|slot| slot.clone())
+    }
+
+    /// Reloads projects and the conversations of each, plus those of no
+    /// project.
+    async fn refresh(self) {
+        let Some(client) = self.client() else {
+            return;
+        };
+        let projects = match client.call(ListProjects {}).await {
+            Ok(projects) => projects,
+            Err(error) => {
+                tracing::warn!("loading projects failed: {}", error);
+                return;
+            }
+        };
+        let mut conversations = Vec::new();
+        let scopes = projects.iter().map(|project| Some(project.id.clone()));
+        for project_id in scopes.chain([None]) {
+            match client.call(ListConversations { project_id }).await {
+                Ok(mut listed) => conversations.append(&mut listed),
+                Err(error) => {
+                    tracing::warn!("loading conversations failed: {}", error);
+                }
+            }
+        }
+        tracing::info!(
+            "loaded {} projects and {} conversations",
+            projects.len(),
+            conversations.len()
+        );
+        self.projects.set(projects);
+        self.conversations.set(conversations);
+    }
+
+    /// Asks for project folders and adds each, named after its folder.
+    fn add_project(self) {
+        self.task(async move {
+            let dialog = nsh_core::file_dialog::OpenDialog::folders()
+                .title(t!("添加项目"))
+                .multiple(true);
+            let folders = match pick_paths(dialog).await {
+                Ok(Some(folders)) => folders,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!("the folder dialog failed: {}", error);
+                    return;
+                }
+            };
+            let Some(client) = self.client() else {
+                tracing::warn!("adding a project before the core connected");
+                return;
+            };
+            for path in folders {
+                let name = path.file_name().map_or_else(
+                    || path.to_string_lossy().into_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let new = NewProject {
+                    path: path.clone(),
+                    name,
+                    color: None,
+                };
+                if let Err(error) = client.call(new).await {
+                    tracing::warn!(
+                        "adding project {} failed: {}",
+                        path.display(),
+                        error
+                    );
+                }
+            }
+            self.refresh().await;
+        });
+    }
+
+    /// Creates an empty conversation of no project and opens it.
+    fn new_conversation(self, agent_id: String) {
+        self.task(async move {
+            let Some(client) = self.client() else {
+                tracing::warn!("new conversation before the core connected");
+                return;
+            };
+            // shortcut: no project; a project picker comes with the project
+            // pages.
+            let new = NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id(agent_id)
+                .title(t!("新会话"))
+                .build();
+            match client.call(new).await {
+                Ok(conversation) => {
+                    let id = conversation.id.clone();
+                    self.refresh().await;
+                    self.open_conversation(id);
+                }
+                Err(error) => {
+                    tracing::warn!("creating a conversation failed: {}", error);
+                }
+            }
+        });
+    }
+
+    /// The whole window: sidebar (or rail), page and right panel over
+    /// the status bar. Pages draw their own headers, as in Antumi.
+    fn root(self) -> impl IntoElement {
+        view()
+            .flex_1()
+            .bg(move || theme().background)
+            .text_color(move || theme().foreground)
+            .child(
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .child(when(
+                        move || self.sidebar_collapsed.get(),
+                        move || self.rail(),
+                    ))
+                    .child(
+                        h_resizable()
+                            .flex_1()
+                            .handle_class("w-px bg-border")
+                            .child(
+                                resizable_panel()
+                                    .size(px(300.0))
+                                    .size_range(px(240.0)..px(480.0))
+                                    .visible(move || {
+                                        !self.sidebar_collapsed.get()
+                                    })
+                                    .child(self.sidebar()),
+                            )
+                            .child(resizable_panel().child(self.page()))
+                            .child(
+                                resizable_panel()
+                                    .size(px(380.0))
+                                    .size_range(px(280.0)..px(640.0))
+                                    .visible(move || self.inspector_open.get())
+                                    .child(self.inspector()),
+                            ),
+                    ),
+            )
+            .child(self.status_bar())
+    }
+
+    /// The right panel's toggle, for the headers of pages that have one.
+    fn inspector_toggle(self) -> impl IntoElement {
+        ui::tool(Icon::Inspector, t!("切换右侧面板"), 28.0, move || {
+            self.inspector_open.update(|open| *open = !*open);
+        })
+    }
+
+    /// The current page's title.
+    fn title(self) -> String {
+        match self.route.get() {
+            Route::Conversation(id) => self
+                .conversations
+                .with(|all| {
+                    all.iter().find(|c| c.id == id).map(|c| c.title.clone())
+                })
+                .unwrap_or_else(|| t!("会话").to_owned()),
+            Route::Task(_) => self.open_task_title(),
+            route => route.label().to_owned(),
+        }
+    }
+
+    /// The raised look of the selected sidebar row (Antumi
+    /// `.inbox-entry.selected`): the surface, bordered.
+    fn raised(selected: bool) -> (AdaptiveColor, AdaptiveColor) {
+        if selected {
+            (token("surface")(), theme().border)
+        } else {
+            (AdaptiveColor::TRANSPARENT, AdaptiveColor::TRANSPARENT)
+        }
+    }
+
+    /// One fixed sidebar entry.
+    fn entry(self, route: Route) -> impl IntoElement {
+        let (fill, edge) = (route.clone(), route.clone());
+        let target = route.clone();
+        view()
+            .key(route.label())
+            .px(px(12.0))
+            .py(px(8.0))
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || Self::raised(self.route.get() == edge).1)
+            .bg(move || Self::raised(self.route.get() == fill).0)
+            .hover(|s| s.bg(token("fill")))
+            .on_press(move || self.route.set(target.clone()))
+            .child(view().text_color(token("text-muted")).child(route.icon()))
+            .child(
+                text(route.label())
+                    .text_size(px(BODY))
+                    .font_weight(FontWeight::MEDIUM),
+            )
+    }
+
+    /// The expanded sidebar: the brand and its toggle, the entries, then
+    /// conversations by project.
+    fn sidebar(self) -> impl IntoElement {
+        view()
+            .flex_1()
+            .bg(token("sidebar"))
+            .child(
+                view()
+                    .h(px(TITLE_BAR))
+                    .flex_shrink_0()
+                    .pl(px(16.0))
+                    .pr(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text("Helm")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(ui::tool(
+                        Icon::Sidebar,
+                        t!("切换侧栏"),
+                        24.0,
+                        move || self.sidebar_collapsed.set(true),
+                    )),
+            )
+            .child(
+                view()
+                    .px(px(8.0))
+                    .gap(px(4.0))
+                    .child(Route::ENTRIES.map(|route| self.entry(route))),
+            )
+            .child(
+                view()
+                    .mt(px(12.0))
+                    .min_h(px(40.0))
+                    .pl(px(20.0))
+                    .pr(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .text_color(token("text-muted"))
+                            .child(Icon::Chat),
+                    )
+                    .child(
+                        text(t!("会话"))
+                            .text_size(px(BODY))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        text(move || {
+                            self.conversations.with(Vec::len).to_string()
+                        })
+                        .text_size(px(BODY))
+                        .text_color(token("text-muted"))
+                        .flex_1(),
+                    )
+                    .child(ui::tool(
+                        Icon::Folder,
+                        t!("添加项目"),
+                        24.0,
+                        move || self.add_project(),
+                    ))
+                    .child(ui::tool(
+                        Icon::Plus,
+                        t!("新建会话"),
+                        24.0,
+                        move || self.toggle_agent_menu(),
+                    )),
+            )
+            .child(when(
+                move || self.agent_menu.get(),
+                move || self.agent_menu(),
+            ))
+            .child(
+                scroll().flex_1().child(
+                    view()
+                        .px(px(8.0))
+                        .pb(px(8.0))
+                        .gap(px(2.0))
+                        .child(when(
+                            move || self.conversations.with(Vec::is_empty),
+                            || {
+                                view().px(px(12.0)).py(px(8.0)).child(
+                                    ui::empty_note(t!(
+                                        "还没有会话，点右上角的 ＋ 新建。"
+                                    )),
+                                )
+                            },
+                        ))
+                        .child(each(
+                            move || self.projects.get(),
+                            |project| project.id.clone(),
+                            move |project, _| self.project_group(project),
+                        ))
+                        .child(self.conversation_rows(None)),
+                ),
+            )
+    }
+
+    /// A project's heading over its conversations, which hang from a
+    /// line under its icon.
+    fn project_group(self, project: ReadSignal<Project>) -> impl IntoElement {
+        let id = project.with_untracked(|project| project.id.clone());
+        let counted = id.clone();
+        view()
+            .pt(px(4.0))
+            .child(
+                view()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_color(token("text-muted"))
+                    .child(Icon::Folder)
+                    .child(
+                        text(move || {
+                            project.with(|project| project.name.clone())
+                        })
+                        .text_size(px(BODY))
+                        .truncate(),
+                    )
+                    .child(
+                        text(move || {
+                            self.conversations
+                                .with(|all| {
+                                    all.iter()
+                                        .filter(|c| {
+                                            c.project_id.as_ref()
+                                                == Some(&counted)
+                                        })
+                                        .count()
+                                })
+                                .to_string()
+                        })
+                        .text_size(px(SMALL))
+                        .text_color(token("text-3")),
+                    ),
+            )
+            .child(
+                view()
+                    .ml(px(19.0))
+                    .pl(px(4.0))
+                    .gap(px(2.0))
+                    .border_l_1()
+                    .border_l_color(move || theme().border)
+                    .child(self.conversation_rows(Some(id))),
+            )
+    }
+
+    /// The conversations of one project, or of none.
+    fn conversation_rows(
+        self,
+        project_id: Option<helm_protocol::model::ProjectId>,
+    ) -> impl IntoElement {
+        each(
+            move || {
+                self.conversations.with(|all| {
+                    all.iter()
+                        .filter(|c| c.project_id == project_id)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            },
+            |conversation| conversation.id.clone(),
+            move |conversation, _| self.conversation_row(conversation),
+        )
+    }
+
+    /// One conversation in the sidebar: its mark, title and age over the
+    /// agent and state; the open one is raised.
+    fn conversation_row(
+        self,
+        conversation: ReadSignal<Conversation>,
+    ) -> impl IntoElement {
+        let id = conversation.with_untracked(|c| c.id.clone());
+        let selected = Route::Conversation(id.clone());
+        let filled = selected.clone();
+        view()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || Self::raised(self.route.get() == selected).1)
+            .bg(move || Self::raised(self.route.get() == filled).0)
+            .hover(|s| s.bg(token("fill")))
+            .on_press(move || self.open_conversation(id.clone()))
+            .flex_row()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w(px(16.0))
+                    .h(px(20.0))
+                    .items_center()
+                    .justify_center()
+                    .child(self.status_mark(conversation)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(
+                        text(move || conversation.with(|c| c.title.clone()))
+                            .text_size(px(BODY))
+                            .truncate(),
+                    )
+                    .child(
+                        text(move || {
+                            conversation.with(|c| {
+                                format!(
+                                    "{} · {}",
+                                    self.agent_called(&c.agent_id),
+                                    t!(c.status.label())
+                                )
+                            })
+                        })
+                        .text_size(px(SMALL))
+                        .text_color(token("text-muted"))
+                        .truncate(),
+                    ),
+            )
+            .child(
+                text(move || self.ago(conversation))
+                    .pt(px(1.0))
+                    .text_size(px(SMALL))
+                    .text_color(token("text-3")),
+            )
+    }
+
+    /// The collapsed sidebar: its toggle, then icons only; the open
+    /// page's icon is tinted.
+    fn rail(self) -> impl IntoElement {
+        view()
+            .w(px(RAIL))
+            .flex_shrink_0()
+            .py(px(8.0))
+            .gap(px(4.0))
+            .items_center()
+            .bg(token("sidebar"))
+            .border_r_1()
+            .border_r_color(move || theme().border)
+            .child(ui::tool(
+                Icon::Sidebar,
+                t!("切换侧栏"),
+                40.0,
+                move || self.sidebar_collapsed.set(false),
+            ))
+            .child(Route::ENTRIES.map(|route| {
+                let (icon, label) = (route.icon(), route.label());
+                let (here, tint) = (route.clone(), route.clone());
+                view()
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .bg(move || {
+                        if self.route.get() == here {
+                            token("accent-bg")()
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
+                    .text_color(move || {
+                        if self.route.get() == tint {
+                            theme().primary
+                        } else {
+                            token("text-muted")()
+                        }
+                    })
+                    .hover(|s| s.bg(token("fill")))
+                    .label(label)
+                    .on_press(move || self.route.set(route.clone()))
+                    .child(icon.sized(20.0))
+            }))
+            .child(ui::tool(Icon::Plus, t!("新建会话"), 40.0, move || {
+                self.toggle_agent_menu()
+            }))
+    }
+
+    /// The page for the current route.
+    fn page(self) -> impl IntoElement {
+        let showing =
+            move |page: fn(&Route) -> bool| move || page(&self.route.get());
+        view()
+            .flex_1()
+            .bg(token("surface"))
+            .child(when(
+                showing(|route| matches!(route, Route::Conversation(_))),
+                move || self.chat_page(),
+            ))
+            .child(when(
+                showing(|route| matches!(route, Route::Tasks)),
+                move || self.board_page(),
+            ))
+            .child(when(
+                showing(|route| matches!(route, Route::Task(_))),
+                move || self.task_page(),
+            ))
+            .child(when(
+                showing(|route| {
+                    matches!(
+                        route,
+                        Route::Overview | Route::Routines | Route::Agents
+                    )
+                }),
+                move || self.placeholder_page(),
+            ))
+    }
+
+    /// The page of a route that has none yet: its header alone.
+    fn placeholder_page(self) -> impl IntoElement {
+        view()
+            .flex_1()
+            .px(px(24.0))
+            .pt(px(20.0))
+            .child(ui::page_header(
+                move || SharedString::from(self.title()),
+                // shortcut: pages are placeholders until their milestones.
+                t!("此页在后续里程碑实现"),
+                view(),
+            ))
+    }
+
+    /// The status bar: the core link while it is down, then language,
+    /// palette and appearance switches.
+    fn status_bar(self) -> impl IntoElement {
+        let switch = |label: Box<dyn Fn() -> String>,
+                      on_press: Box<dyn Fn()>| {
+            view()
+                .h(px(24.0))
+                .px(px(8.0))
+                .justify_center()
+                .rounded(px(6.0))
+                .hover(|s| s.bg(token("fill")))
+                .on_press(on_press)
+                .child(text(label).text_size(px(SMALL)))
+        };
+        let down = move || !matches!(self.core.get(), CoreState::Connected(_));
+        view()
+            .h(px(STATUS_BAR))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .gap(px(4.0))
+            .flex_row()
+            .items_center()
+            .bg(token("surface"))
+            .border_t_1()
+            .border_t_color(move || theme().border)
+            .text_color(token("text-muted"))
+            .child(when(down, move || {
+                let tint = move || match self.core.get() {
+                    CoreState::Failed(_) => theme().destructive,
+                    _ => token("warning")(),
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        view().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(tint),
+                    )
+                    .child(
+                        text(move || match self.core.get() {
+                            CoreState::Failed(error) => {
+                                t!("core 未连接：%{error}", error = error)
+                            }
+                            _ => t!("连接中…").to_owned(),
+                        })
+                        .text_size(px(SMALL))
+                        .text_color(tint)
+                        .truncate(),
+                    )
+            }))
+            .child(view().flex_1())
+            .child(switch(
+                Box::new(move || self.language.get().label().to_owned()),
+                Box::new(move || {
+                    let next = self.language.get_untracked().next();
+                    next.apply();
+                    self.language.set(next);
+                }),
+            ))
+            .child(switch(
+                Box::new(move || self.palette.get().label().to_owned()),
+                Box::new(move || {
+                    let next = self.palette.get_untracked().next();
+                    next.apply();
+                    self.palette.set(next);
+                }),
+            ))
+            .child(switch(
+                Box::new(move || self.appearance.get().label().to_owned()),
+                Box::new(move || {
+                    let next = self.appearance.get_untracked().next();
+                    set_color_scheme(next);
+                    self.appearance.set(next);
+                }),
+            ))
+    }
+}
+
+/// The application's root: the main window with the shell inside.
+#[component]
+pub fn App() -> impl IntoElement {
+    let workspace = Workspace::new();
+    // `cargo run` applies no `nsh.json` theme, so set the palette here.
+    workspace.palette.get_untracked().apply();
+    Language::install();
+    workspace.language.get_untracked().apply();
+    workspace.connect();
+    workspace.watch();
+    workspace.watch_mentions();
+    workspace.watch_inspector();
+    workspace.watch_workbench();
+    // Every terminal below runs on libghostty instead of nsh's emulator.
+    #[cfg(target_os = "linux")]
+    provide_context(helm_terminal::GhosttyEmulator::factory());
+    // Texts read once while building are not reactive, so the whole tree
+    // is rebuilt when the engine's locale changes (`set_locale` lands
+    // there a frame later); all state lives in signals.
+    app_window().id("main").content(move || {
+        each(
+            || [nsh_core::element::locale().to_string()],
+            String::clone,
+            move |_, _| workspace.root(),
+        )
+    })
+}

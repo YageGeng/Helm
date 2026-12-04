@@ -1,0 +1,23 @@
+[package]
+name = "helm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+helm-core = { workspace = true }
+helm-daemon = { workspace = true }
+helm-protocol = { workspace = true }
+helm-store = { workspace = true }
+
+# Async runtime
+tokio = { workspace = true, features = ["signal"] }
+
+# Errors and logging
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

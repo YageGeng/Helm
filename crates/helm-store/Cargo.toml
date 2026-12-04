@@ -1,0 +1,26 @@
+[package]
+name = "helm-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+helm-protocol = { workspace = true, features = ["sqlx"] }
+
+# Storage
+sqlx = { workspace = true }
+
+# Serialization
+serde_json = { workspace = true }
+
+# Errors and logging
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Async runtime
+tokio = { workspace = true }
