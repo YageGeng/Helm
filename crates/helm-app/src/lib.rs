@@ -478,10 +478,10 @@ impl Workspace {
             };
             // shortcut: no project; a project picker comes with the project
             // pages.
+            // Untitled: the core names it after its first message.
             let new = NewConversation::builder()
                 .kind(ConversationKind::Chat)
                 .agent_id(agent_id)
-                .title(t!("新会话"))
                 .build();
             match client.call(new).await {
                 Ok(conversation) => {
@@ -839,7 +839,7 @@ impl Workspace {
                     .flex_1()
                     .gap(px(2.0))
                     .child(
-                        text(move || conversation.with(|c| c.title.clone()))
+                        text(move || conversation.with(Titled::shown_title))
                             .text_size(px(BODY))
                             .truncate(),
                     )
@@ -871,7 +871,7 @@ impl Workspace {
                     .child(when(splittable, move || {
                         let beside = beside.clone();
                         let title =
-                            conversation.with_untracked(|c| c.title.clone());
+                            conversation.with_untracked(Titled::shown_title);
                         let label = t!("在旁边打开：%{title}", title = title);
                         ui::tool(Icon::Inspector, label, 20.0, move || {
                             self.open_beside(beside.clone())
@@ -1091,4 +1091,20 @@ pub fn App() -> impl IntoElement {
             move |_, _| workspace.root(),
         )
     })
+}
+
+/// The title a conversation shows: its own, or 新会话 while untitled.
+pub(crate) trait Titled {
+    /// What lists and headers show for it.
+    fn shown_title(&self) -> String;
+}
+
+impl Titled for Conversation {
+    fn shown_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            t!("新会话")
+        } else {
+            self.title.clone()
+        }
+    }
 }

@@ -9,6 +9,7 @@ use nsh_core::prelude::*;
 use nsh_core::t;
 use typed_builder::TypedBuilder;
 
+use crate::Titled;
 use crate::shortcuts::Action;
 use crate::workbench::PanelTab;
 use crate::{Route, SMALL, Workspace, token, ui};
@@ -225,7 +226,7 @@ impl Workspace {
                         Entry::builder()
                             .kind(Kind::Conversation)
                             .id(c.id.0.clone())
-                            .title(c.title.clone())
+                            .title(c.shown_title())
                             .detail(project)
                             .at(c.updated_at)
                             .score(score)

@@ -376,7 +376,9 @@ impl Workspace {
         let count = move || column.with(Vec::len);
         let tint = status_token(status);
         view()
-            .min_w(px(240.0))
+            // Narrower than Antumi's 240 so the four columns fit beside the
+            // sidebar at 1280 points; wider boards still scroll.
+            .min_w(px(200.0))
             .max_w(px(400.0))
             .flex_1()
             .rounded(px(12.0))

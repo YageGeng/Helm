@@ -264,6 +264,10 @@ pub enum ChatContent {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<String>,
+        /// The agent's point just before this message, where
+        /// `conversation.fork` can start a new history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_cursor: Option<String>,
     },
     /// The agent's reply, its streamed chunks joined.
     AgentMessage { text: String },
@@ -372,6 +376,14 @@ pub struct PermissionItem {
     pub title: String,
     /// The answers the agent offers.
     pub options: Vec<PermissionChoice>,
+    /// The ACP tool kind it is for; `switch_mode` is a plan to approve.
+    #[builder(default)]
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The plan to approve, for a `switch_mode` request.
+    #[builder(default)]
+    #[serde(default)]
+    pub plan: Option<String>,
     /// The answer; `None` while waiting.
     #[builder(default)]
     #[serde(default)]

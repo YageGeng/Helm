@@ -8,14 +8,15 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, ImageContent, InitializeRequest,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities,
+    ContentBlock, CursorId, ForkSessionRequest, InitializeRequest,
     LoadSessionRequest, NewSessionRequest, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigValueId,
-    SessionId, SessionNotification, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, TextContent,
+    SessionCursorsCapabilities, SessionId, SessionNotification,
+    SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use agent_client_protocol::{Agent, Client};
+use agent_client_protocol::{Agent, Client, UntypedMessage};
 use helm_agents::{AgentAdapter, DaemonLines, UsageLimit, find_adapter};
 use helm_protocol::core::{Ack, CoreEvent, Delivery, RpcError, TurnStarted};
 use helm_protocol::daemon::{Io, List, ProcessId, Spawn};
@@ -41,8 +42,13 @@ struct AgentProcess {
     exited: oneshot::Receiver<helm_protocol::daemon::ExitStatus>,
 }
 
+/// The steering extension codex-acp and claude-agent-acp offer in
+/// `initialize` (`_meta.steering.supported`), as Antumi calls it.
+const STEERING: &str = "_session/steering";
+
 /// How long a stopped agent may take to exit before the next one starts.
-const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const EXIT_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 /// How a turn ended, for what follows it.
 struct TurnOutcome {
@@ -69,8 +75,19 @@ struct Live {
     ended: mpsc::UnboundedSender<TurnOutcome>,
     /// The agent takes images in prompts.
     takes_images: bool,
+    /// The agent takes messages into a running turn ([`STEERING`]).
+    steers: bool,
+    /// The folder the session works in; forks work there too.
+    cwd: PathBuf,
     /// The agent's adapter, which reads its usage-limit errors.
     adapter: &'static dyn AgentAdapter,
+}
+
+/// What `open` learns of the session and the agent.
+struct Opened {
+    session_id: SessionId,
+    takes_images: bool,
+    steers: bool,
 }
 
 /// One conversation's running session.
@@ -345,14 +362,15 @@ impl AgentSession {
             find_adapter(&conversation.agent_id).ok_or_else(|| {
                 format!("unknown agent {}", conversation.agent_id)
             })?;
-        let (session_id, takes_images) =
-            self.open(&connection, conversation, cwd).await?;
+        let opened = self.open(&connection, conversation, cwd.clone()).await?;
         let (ended, mut turn_ends) = mpsc::unbounded_channel();
         let live = Live {
             connection,
-            session_id,
+            session_id: opened.session_id,
             ended,
-            takes_images,
+            takes_images: opened.takes_images,
+            steers: opened.steers,
+            cwd,
             adapter,
         };
         // Streamed text is stored and told in batches; this sends the
@@ -387,21 +405,41 @@ impl AgentSession {
 
     /// `initialize`, then `session/load` of the stored session or
     /// `session/new`, then the conversation's kept settings; the session
-    /// and whether the agent takes images.
+    /// and what the agent can do.
     async fn open(
         &self,
         connection: &ConnectionTo<Agent>,
         conversation: &Conversation,
         cwd: PathBuf,
-    ) -> Result<(SessionId, bool), String> {
+    ) -> Result<Opened, String> {
+        // Cursors tell where the session can be forked (§5.2).
+        let capabilities = ClientCapabilities::new().session(
+            ClientSessionCapabilities::new()
+                .cursors(SessionCursorsCapabilities::new()),
+        );
         let initialized = connection
-            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .send_request(
+                InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(capabilities),
+            )
             .block_task()
             .await
             .map_err(|error| format!("ACP initialize failed: {error}"))?;
         let can_load = initialized.agent_capabilities.load_session;
         let takes_images =
             initialized.agent_capabilities.prompt_capabilities.image;
+        let steers = initialized
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("steering"))
+            .and_then(|steering| steering.get("supported"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        tracing::info!(
+            "agent of {} takes messages into a turn: {}",
+            conversation.id,
+            steers
+        );
         let session_id = match (&conversation.acp_session_id, can_load) {
             (Some(stored), true) => {
                 let session_id = SessionId::new(stored.clone());
@@ -489,7 +527,11 @@ impl AgentSession {
                 ),
             }
         }
-        Ok((session_id, takes_images))
+        Ok(Opened {
+            session_id,
+            takes_images,
+            steers,
+        })
     }
 
     /// Sets `id` to `value` at the agent, the way `route` says.
@@ -600,31 +642,22 @@ impl AgentSession {
                 format!("{} is already running a turn", self.conversation_id),
             ));
         }
-        // shortcut: images are written on the session's task; move it to a
-        // blocking thread if large images stall other commands.
-        let folder = self.sessions.paths.attachments();
-        let files = Attachment::check_all(&message.images)?
-            .iter()
-            .map(|image| image.save(&folder))
-            .map(|saved| saved.map(|path| path.display().to_string()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| {
-                tracing::error!("keeping an image failed: {}", error);
-                RpcError::new(RpcError::INTERNAL_ERROR, error)
-            })?;
-        let turn_id = self
-            .recorder
-            .begin_turn(message.text.clone(), files)
-            .await?;
-        let blocks =
-            std::iter::once(ContentBlock::Text(TextContent::new(message.text)))
-                .chain(message.images.into_iter().map(|image| {
-                    ContentBlock::Image(ImageContent::new(
-                        image.data,
-                        image.mime_type,
-                    ))
-                }))
-                .collect();
+        let files = self.keep_images(&message)?;
+        let text = message.text.clone();
+        self.prompt(live, text, files, message.into_blocks()).await
+    }
+
+    /// Records the user's `text` with its kept image `files` as a new
+    /// turn and prompts the agent with `blocks`; the turn ends on its own
+    /// task. The recorder refuses it while a turn runs.
+    async fn prompt(
+        &self,
+        live: &Live,
+        text: String,
+        files: Vec<String>,
+        blocks: Vec<ContentBlock>,
+    ) -> Result<TurnStarted, RpcError> {
+        let turn_id = self.recorder.begin_turn(text, files).await?;
         let prompt = PromptRequest::new(live.session_id.clone(), blocks);
         let sender = live.connection.clone();
         let recorder = Arc::clone(&self.recorder);
@@ -660,6 +693,135 @@ impl AgentSession {
             turn_id,
             queued_id: None,
         })
+    }
+
+    /// Writes `message`'s images to the attachments folder; their paths.
+    /// `shortcut:` images are written on the session's task; move it to a
+    /// blocking thread if large images stall other commands.
+    fn keep_images(&self, message: &Outgoing) -> Result<Vec<String>, RpcError> {
+        let folder = self.sessions.paths.attachments();
+        Attachment::check_all(&message.images)?
+            .iter()
+            .map(|image| image.save(&folder))
+            .map(|saved| saved.map(|path| path.display().to_string()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                tracing::error!("keeping an image failed: {}", error);
+                RpcError::new(RpcError::INTERNAL_ERROR, error)
+            })
+    }
+
+    /// Sends `message` into the running turn ([`STEERING`]); the agent
+    /// goes on with it in mind. A turn that ended meanwhile gets it as a
+    /// turn of its own.
+    async fn steer(
+        &self,
+        live: &Live,
+        message: Outgoing,
+    ) -> Result<TurnStarted, RpcError> {
+        // Kept before the agent hears of them, so a failed write never
+        // leaves a message the agent has but the chat lacks.
+        let files = self.keep_images(&message)?;
+        let text = message.text.clone();
+        let blocks = message.into_blocks();
+        let params = serde_json::json!({
+            "sessionId": live.session_id,
+            "prompt": &blocks,
+            // Never let the agent start a turn of its own for it.
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+        });
+        let request =
+            UntypedMessage::new(STEERING, params).map_err(|error| {
+                RpcError::new(RpcError::INTERNAL_ERROR, error.to_string())
+            })?;
+        tracing::info!("steering the turn of {}", self.conversation_id);
+        let answer = live
+            .connection
+            .send_request(request)
+            .block_task()
+            .await
+            .map_err(|error| {
+            tracing::warn!(
+                "steering {} failed: {}",
+                self.conversation_id,
+                error
+            );
+            RpcError::new(
+                RpcError::AGENT_UNAVAILABLE,
+                format!("插话失败：{error}"),
+            )
+        })?;
+        let outcome = answer.get("outcome").and_then(serde_json::Value::as_str);
+        match outcome {
+            Some("injected" | "startedNewTurn") => {
+                let turn_id = self
+                    .recorder
+                    .steer_message(text, files)
+                    .await
+                    .unwrap_or_default();
+                Ok(TurnStarted {
+                    turn_id,
+                    queued_id: None,
+                })
+            }
+            Some("promptRequired") => {
+                tracing::info!(
+                    "the turn of {} ended before the steer; sending it",
+                    self.conversation_id
+                );
+                self.prompt(live, text, files, blocks).await
+            }
+            other => {
+                tracing::warn!(
+                    "steering {} answered {:?}",
+                    self.conversation_id,
+                    other
+                );
+                Err(RpcError::new(
+                    RpcError::AGENT_UNAVAILABLE,
+                    format!("插话失败：{}", other.unwrap_or("无结果")),
+                ))
+            }
+        }
+    }
+
+    /// `conversation.fork` at the agent: a new session whose history is
+    /// this one's before `cursor`; its id.
+    async fn fork(
+        &self,
+        live: &Live,
+        cursor: String,
+    ) -> Result<String, RpcError> {
+        if self.recorder.is_busy().await {
+            return Err(RpcError::new(
+                RpcError::CONVERSATION_BUSY,
+                "fork after the turn",
+            ));
+        }
+        tracing::info!("forking {} at {}", self.conversation_id, cursor);
+        let forked = live
+            .connection
+            .send_request(
+                ForkSessionRequest::new(
+                    live.session_id.clone(),
+                    live.cwd.clone(),
+                )
+                .cursor_id(CursorId::new(cursor)),
+            )
+            .block_task()
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    "forking {} failed: {}",
+                    self.conversation_id,
+                    error
+                );
+                RpcError::new(
+                    RpcError::AGENT_UNAVAILABLE,
+                    format!("ACP session/fork failed: {error}"),
+                )
+            })?;
+        Ok(forked.session_id.to_string())
     }
 
     /// After a turn the quota stopped (§3.5): marks the account used up,
@@ -853,8 +1015,12 @@ impl AgentSession {
             (true, Delivery::Now) => {
                 return self.start_turn(live, message).await;
             }
+            (true, Delivery::Steer) if live.steers => {
+                return self.steer(live, message).await;
+            }
             (true, Delivery::AfterTurn) => false,
-            (true, Delivery::Interrupt) => true,
+            // An agent that cannot steer is interrupted instead.
+            (true, Delivery::Interrupt | Delivery::Steer) => true,
         };
         // A queued message is checked now; one sent now, by its turn.
         Attachment::check_all(&message.images)?;
@@ -950,6 +1116,9 @@ impl AgentSession {
                 // A client reading the config has just opened the
                 // conversation: it wants the context usage too.
                 self.recorder.tell_context().await;
+            }
+            SessionCommand::Fork { cursor, reply } => {
+                let _ = reply.send(self.fork(live, cursor).await);
             }
             SessionCommand::SetConfig {
                 config_id,

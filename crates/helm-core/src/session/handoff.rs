@@ -40,7 +40,7 @@ impl fmt::Display for Transcript<'_> {
                 continue;
             };
             match content {
-                ChatContent::UserMessage { text, images } => {
+                ChatContent::UserMessage { text, images, .. } => {
                     writeln!(f, "## 用户\n\n{text}\n")?;
                     for image in images {
                         writeln!(f, "- 图片：`{image}`")?;
@@ -78,23 +78,7 @@ impl Sessions {
         handoff: Handoff,
     ) -> Result<Conversation, RpcError> {
         let id = &handoff.conversation_id;
-        let from = self.store.conversation(id).await?.ok_or_else(|| {
-            RpcError::new(RpcError::NOT_FOUND, format!("conversation {id}"))
-        })?;
-        // A task has exactly one conversation.
-        if from.kind != ConversationKind::Chat {
-            tracing::warn!("{} is not a chat and cannot be handed over", id);
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "only a chat can be handed over",
-            ));
-        }
-        if from.status.is_busy() {
-            return Err(RpcError::new(
-                RpcError::CONVERSATION_BUSY,
-                "hand over after the turn",
-            ));
-        }
+        let from = self.idle_chat(id, "handoff").await?;
         if find_adapter(&handoff.agent_id).is_none() {
             tracing::warn!("handoff of {} to unknown {}", id, handoff.agent_id);
             return Err(RpcError::new(
@@ -112,6 +96,13 @@ impl Sessions {
             if done {
                 break;
             }
+        }
+        if items.is_empty() {
+            tracing::info!("{} has nothing said to hand over", id);
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "nothing to hand over yet",
+            ));
         }
         let folder = self.paths.handoffs();
         let file = folder.join(format!("{}-{}.md", id, now_ms()));
@@ -137,7 +128,10 @@ impl Sessions {
             file.display()
         );
 
+        // A new agent started while this one still exits can stall for
+        // minutes (seen with codex): wait for it to be gone.
         self.stop(id).await;
+        self.agent_gone(id).await;
         let mut new = NewConversation::builder()
             .kind(ConversationKind::Chat)
             .agent_id(handoff.agent_id)

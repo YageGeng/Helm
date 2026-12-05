@@ -67,7 +67,7 @@ fn board_runs_a_task_through_its_states() {
         .expect("project loaded");
     app.press("text:/^任务$/ >> nth=0").expect("board opened");
     app.wait_for("label:未执行 · 0").expect("empty board");
-    // Columns keep Antumi's 240–400 width (the cancelled one is hidden).
+    // Columns are 200–400 wide (the cancelled one is hidden).
     for column in ["未执行", "执行中", "待验收", "已完成"] {
         let layout = app
             .screen()
@@ -76,7 +76,7 @@ fn board_runs_a_task_through_its_states() {
             .expect("column laid out");
         let width = layout.bounds.size.width;
         assert!(
-            width >= px(240.0) && width <= px(400.0),
+            width >= px(200.0) && width <= px(400.0),
             "{column} is {width:?} wide"
         );
     }

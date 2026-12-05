@@ -161,7 +161,7 @@ core 里有一个 `UsageService`，每 5 分钟查一次每个已登录账号，
 | 5.1c ✅ | `UsageService` 额度查询、额度条 | 两家响应 JSON 的解析单元测试；真实查询手动验一次 |
 | 5.1d ✅ | 识别额度用完、换号、到点续跑、`usage_limit` 消息 | 每家错误数据的解析单元测试；换号和续跑的规则写成纯函数，做单元测试 |
 | 5.1e ✅ | 移交 | 真实 codex-acp：移交后新会话的第一条消息引用了移交文件 |
-| 5.2 | 插话（`_session/steering`）、计划卡、在旧消息处分叉 | 真实 codex-acp：回合进行中插一句话，回复里能体现这句话 |
+| 5.2 ✅ | 插话（`_session/steering`）、计划卡、在旧消息处分叉 | 真实 codex-acp：回合进行中插一句话，回复里能体现这句话 |
 
 **测试约束（2026-12-04 用户决定）**：凡是要连真实智能体的测试和探测，一律只用 codex。不读、不用 Claude 的登录凭据：不碰 `.credentials.json`，不调 Anthropic 的用量接口，不对真实的 Claude 账号运行 claude-agent-acp。Claude 相关的代码路径（凭据解析、用量查询、额度错误解析）只用写在测试里的假 JSON 数据做单元测试。
 
@@ -211,3 +211,17 @@ core 里有一个 `UsageService`，每 5 分钟查一次每个已登录账号，
 - 移交文件是 `<helm home>/handoffs/<原会话 id>-<毫秒>.md`。写入用户消息（含图片路径）、Agent 回复、工具调用（标题和状态各一行）、计划；不写思考、权限请求、回合结束和额度消息。新会话沿用原标题和项目，账号是本机账号（「自动」）。
 - 界面：聊天头部的「移交」按钮（只对空闲的聊天会话显示），点开后在输入框上方列出已安装的 Agent；输入框里的文字作为备注一起发出，成功后清空并打开新会话。`shortcut:` 没有单独的备注输入框，也没有放进会话菜单（Helm 还没有会话菜单）。
 - **测试**：真实 codex-acp 端到端：移交给 codex-acp 后，新会话第一条消息含移交文件路径，文件里有原会话的用户消息，新 Agent 读文件后答出了原会话里要求回复的词。界面的无头测试只验证「移交」能打开、关闭 Agent 列表，没有点下去真正移交。移交给 Claude 没测（按用户要求）。
+
+5.2 已完成（2026-12-04）。做法和取舍：
+
+- **插话**：`initialize` 返回的 `_meta.steering.supported` 记在会话上。新增 `Delivery::Steer`（只加枚举值）：回合进行中，发 `_session/steering { sessionId, prompt, _meta.steering.idleBehavior = "promptRequired" }`（Antumi 的格式）。回 `injected`/`startedNewTurn` 时，这句话作为当前回合里的一条用户消息记下；回 `promptRequired`（回合刚好结束）时，照常开一个新回合；其它结果或请求出错，报错给客户端。不支持插话的智能体，`Steer` 当作「打断并发送」。界面上发送方式卡片里加了「插话」。
+- **计划卡**：codex 的计划模式（`collaboration_mode = plan`）在计划写完后发一个权限请求，工具类型是 `switch_mode`，`rawInput.plan` 是计划正文，选项是 `implement_plan` / `revise_plan`。`PermissionItem` 加了 `kind`、`plan` 两个可选字段。权限面板看到 `plan` 时，标题换成「计划已就绪，是否开始执行？」，上面加一块可滚动的 markdown 计划正文；按钮还是智能体给的那两个选项。
+- **在旧消息处分叉（回退）**：ACP 不能就地改写会话，所以「回退」做成分叉新会话。客户端在 `initialize` 声明 `session.cursors`；codex 在第 2 个及以后的回合开始时发 `cursor_update`，指向这条用户消息之前的位置。recorder 把回合里第一个可分叉的 cursor 记在这条用户消息上（`ChatContent::UserMessage.fork_cursor`，可选字段）。新方法 `conversation.fork { conversation_id, seq }`：
+  - 在第一条用户消息处分叉：不需要智能体，直接建一个空的新会话。
+  - 其它位置：让原会话的智能体 `session/fork` 到这个 cursor，拿到新的 ACP 会话 id；然后**停掉原会话的智能体进程**（探测确认：原进程活着时，新会话被它锁住，别的进程 `session/load` 会得到 `thread_active_writer`；`session/close` 也解不开锁，只有进程退出才行）。
+  - 新会话复制原会话的智能体、项目、标题、设置、账号和「手动指定」标记，把 seq 之前的聊天记录原样拷过去（`Store::copy_chat_items`，保留 seq）。
+  - 界面：空闲时每条用户消息下面有「重新编辑」，点了就分叉、打开新会话，把原消息的文字放进输入框。
+- 验证（真实 codex-acp，`crates/helm-core/tests/session.rs` 第 5、6 步）：让 codex 数数，第一段回复出来后插话「最后加上 banana」，回复里有 banana；再发「Reply with exactly: kiwi」，在这条消息处分叉，问新会话出现过哪些水果，回答里有 banana、没有 kiwi。store 的集成测试覆盖了拷贝范围和拷贝后接着编号。
+- 分叉和移交都会先停掉原会话的进程，并等它退出（最多 5 秒），然后才返回新会话。实测不等的话，新会话的第一条消息会卡好几分钟（2026-12-05 真机测试：415 秒和 413 秒）。
+- `shortcut:` 只读 cursor 的 id 和是否可分叉，不读 anchor；如果以后智能体在一个回合里报出别的位置，要改成按 anchor 匹配。旧会话（5.2 之前的记录）没有 cursor，只能在第一条消息处分叉；codex 在 `session/load` 时会重发 cursor，但 replay 期间 recorder 不记，所以补不上。
+- **没测**：计划卡没有自动化测试（要跑一次真实的计划模式回合，耗时长），只有探测确认了数据格式；插话的「不支持时退化为打断」和 `promptRequired` 分支没有测试；界面的「插话」「重新编辑」按钮没有无头测试。

@@ -23,15 +23,15 @@ use helm_protocol::HelmPaths;
 use helm_protocol::core::{
     Ack, AddAccount, AgentInfo, CORE_PROTOCOL_VERSION, CancelResume,
     CancelTask, CancelTurn, CleanWorktree, CloseTerminal, CoreEndpoint,
-    CoreEvent, CoreMethod, DeleteAccount, DeleteTask, GetConfig, GetGitStatus,
-    GetQueue, GetTaskChanges, GetTaskDiff, GitCommit, Handoff, ListAccounts,
-    ListAgents, ListChatItems, ListConversations, ListDirFiles, ListFiles,
-    ListProjects, ListQuotas, ListTasks, LoginAccount, MoveTask, OpenTerminal,
-    ReadFile, RefreshQuotas, RenameAccount, ReopenTask, ResizeTerminal,
-    RespondPermission, RpcError, RpcNotification, RpcOutcome, RpcRequest,
-    RpcResponse, SendMessage, SendQueued, SetConfig, SetConversationAccount,
-    StartTask, SubmitTask, SystemHello, SystemHelloResult, Unqueue, UpdateTask,
-    WriteFile, WriteTerminal,
+    CoreEvent, CoreMethod, DeleteAccount, DeleteTask, ForkConversation,
+    GetConfig, GetGitStatus, GetQueue, GetTaskChanges, GetTaskDiff, GitCommit,
+    Handoff, ListAccounts, ListAgents, ListChatItems, ListConversations,
+    ListDirFiles, ListFiles, ListProjects, ListQuotas, ListTasks, LoginAccount,
+    MoveTask, OpenTerminal, ReadFile, RefreshQuotas, RenameAccount, ReopenTask,
+    ResizeTerminal, RespondPermission, RpcError, RpcNotification, RpcOutcome,
+    RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
+    SetConversationAccount, StartTask, SubmitTask, SystemHello,
+    SystemHelloResult, Unqueue, UpdateTask, WriteFile, WriteTerminal,
 };
 use helm_protocol::model::{NewConversation, NewProject, NewTask};
 use helm_store::Store;
@@ -650,6 +650,12 @@ impl CoreService {
                         service.accounts.set_conversation_account(set).await
                     },
                 )
+                .await
+            }
+            ForkConversation::NAME => {
+                self.handle(params, async |service, fork: ForkConversation| {
+                    service.sessions.fork(fork).await
+                })
                 .await
             }
             Handoff::NAME => {

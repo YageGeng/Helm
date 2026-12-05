@@ -231,6 +231,96 @@ impl Store {
         Ok(())
     }
 
+    /// Forks `from` before item `before_seq` in one transaction: a chat
+    /// of the same agent, project, options and account, in agent session
+    /// `session` when given, holding `from`'s items before that seq with
+    /// their numbers. Nothing is kept when a step fails.
+    pub async fn fork_conversation(
+        &self,
+        from: &Conversation,
+        before_seq: i64,
+        session: Option<&str>,
+    ) -> Result<Conversation, StoreError> {
+        let mut transaction =
+            logged("starting a fork", self.pool.begin().await)?;
+        let mut new = NewConversation::builder()
+            .kind(from.kind)
+            .agent_id(from.agent_id.clone())
+            .title(from.title.clone())
+            .options(from.options.clone())
+            .build();
+        new.project_id = from.project_id.clone();
+        let created =
+            Self::insert_conversation(&mut *transaction, new, None).await?;
+        let to: Conversation = logged(
+            "forking a conversation",
+            sqlx::query_as(
+                "UPDATE conversations
+                 SET acp_session_id = ?, account_id = ?, account_pinned = ?
+                 WHERE id = ? RETURNING *",
+            )
+            .bind(session)
+            .bind(&from.account_id)
+            .bind(from.account_pinned)
+            .bind(&created.id)
+            .fetch_one(&mut *transaction)
+            .await,
+        )?;
+        let copied = logged(
+            "copying chat items",
+            sqlx::query(
+                "INSERT INTO chat_items
+                     (conversation_id, seq, turn_id, kind, payload, created_at)
+                 SELECT ?, seq, turn_id, kind, payload, created_at
+                 FROM chat_items WHERE conversation_id = ? AND seq < ?",
+            )
+            .bind(&to.id)
+            .bind(&from.id)
+            .bind(before_seq)
+            .execute(&mut *transaction)
+            .await,
+        )?
+        .rows_affected();
+        logged("committing a fork", transaction.commit().await)?;
+        tracing::info!(
+            "forked {} before {} into {} with {} items",
+            from.id,
+            before_seq,
+            to.id,
+            copied
+        );
+        Ok(to)
+    }
+
+    /// Names an untitled conversation `title`; whether it was untitled.
+    /// One statement, so a title the user set meanwhile is never replaced.
+    pub async fn name_conversation(
+        &self,
+        id: &ConversationId,
+        title: &str,
+    ) -> Result<bool, StoreError> {
+        let result = logged(
+            "naming a conversation",
+            sqlx::query(
+                "UPDATE conversations SET title = ?, updated_at = ?
+                 WHERE id = ? AND title = ''",
+            )
+            .bind(title)
+            .bind(now_ms())
+            .bind(id)
+            .execute(&self.pool)
+            .await,
+        )?;
+        let named = result.rows_affected() > 0;
+        if named {
+            tracing::info!(
+                "conversation {} is named after its first message",
+                id
+            );
+        }
+        Ok(named)
+    }
+
     /// Records where a conversation's agent works: its worktree (`None`
     /// once removed) and branch.
     pub async fn set_conversation_worktree(

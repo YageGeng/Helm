@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, Cost as AcpCost, Plan, PromptResponse,
+    ContentBlock, Cost as AcpCost, CursorUpdate, Plan, PromptResponse,
     RequestPermissionRequest, SessionUpdate, StopReason as AcpStopReason,
     ToolCall, ToolCallUpdate, Usage as AcpUsage,
 };
@@ -74,6 +75,9 @@ struct Turn {
     open_text: Option<OpenText>,
     tool_calls: HashMap<String, (i64, ToolCallItem)>,
     plan_seq: Option<i64>,
+    /// The user message that started it, with its seq; the agent's fork
+    /// point before it is added once announced.
+    message: (i64, ChatContent),
 }
 
 /// What the recorder knows between updates.
@@ -90,6 +94,10 @@ struct State {
     /// How full the context window is, as the agent last said.
     context: Option<ContextUsage>,
 }
+
+/// The most characters of a first message an untitled conversation takes
+/// as its title.
+const TITLE_CHARS: usize = 40;
 
 /// Records one conversation's session.
 pub(crate) struct Recorder {
@@ -410,15 +418,21 @@ impl Recorder {
         }
         let id = uuid::Uuid::new_v4().to_string();
         tracing::info!("turn {} of {} starts", id, self.conversation_id);
-        if self
-            .append(&id, ChatContent::UserMessage { text, images })
-            .await
-            .is_none()
-        {
+        let message = ChatContent::UserMessage {
+            text,
+            images,
+            fork_cursor: None,
+        };
+        let Some(seq) = self.append(&id, message.clone()).await else {
             return Err(RpcError::new(
                 RpcError::INTERNAL_ERROR,
                 "cannot record the message",
             ));
+        };
+        // Only a chat's first message can name it: later turns skip the
+        // write, which runs under the state lock.
+        if let (1, ChatContent::UserMessage { text, .. }) = (seq, &message) {
+            self.name_after(text).await;
         }
         let cost_at_start =
             state.context.as_ref().and_then(ContextUsage::cost_amount);
@@ -430,10 +444,93 @@ impl Recorder {
             open_text: None,
             tool_calls: HashMap::new(),
             plan_seq: None,
+            message: (seq, message),
         });
         drop(state);
         self.set_status(ConversationStatus::Running).await;
         Ok(id)
+    }
+
+    /// Names an untitled conversation after `text`, its first line cut to
+    /// [`TITLE_CHARS`], and tells clients.
+    async fn name_after(&self, text: &str) {
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+        let Some(line) = line else {
+            return;
+        };
+        let mut title: String = line.chars().take(TITLE_CHARS).collect();
+        if line.chars().count() > TITLE_CHARS {
+            title.push('…');
+        }
+        let id = &self.conversation_id;
+        match self.store.name_conversation(id, &title).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!("naming {} failed: {}", id, error);
+                return;
+            }
+        }
+        match self.store.conversation(id).await {
+            Ok(Some(named)) => {
+                let _ = self.events.send(CoreEvent::ConversationChanged(named));
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                "reading {} after naming it failed: {}",
+                id,
+                error
+            ),
+        }
+    }
+
+    /// Keeps the first fork point announced in a turn on its user message:
+    /// codex announces the point before a turn's message as the turn
+    /// starts (`docs/specs/M5-accounts.md` §5.2). `shortcut:` the cursor's
+    /// anchor is not read; read it if an agent announces other points.
+    async fn keep_fork_cursor(&self, turn: &mut Turn, cursor: &CursorUpdate) {
+        let forks = matches!(
+            &cursor.capabilities,
+            MaybeUndefined::Value(capabilities) if capabilities.fork.is_some()
+        );
+        let (seq, message) = &mut turn.message;
+        let ChatContent::UserMessage { fork_cursor, .. } = message else {
+            return;
+        };
+        if !forks || fork_cursor.is_some() {
+            return;
+        }
+        tracing::debug!(
+            "turn {} of {} forks at {}",
+            turn.id,
+            self.conversation_id,
+            cursor.cursor_id
+        );
+        *fork_cursor = Some(cursor.cursor_id.to_string());
+        let (seq, content) = (*seq, message.clone());
+        self.replace(seq, content).await;
+    }
+
+    /// Records `text` sent into the running turn (`_session/steering`);
+    /// the turn's id, or `None` when no turn runs any more.
+    pub(crate) async fn steer_message(
+        &self,
+        text: String,
+        images: Vec<String>,
+    ) -> Option<String> {
+        let mut state = self.state.lock().await;
+        let turn = state.turn.as_mut()?;
+        // What the agent says next answers it, so it starts a new message.
+        self.close_text(turn).await;
+        let turn_id = turn.id.clone();
+        let message = ChatContent::UserMessage {
+            text,
+            images,
+            fork_cursor: None,
+        };
+        self.append(&turn_id, message).await?;
+        tracing::info!("steered turn {} of {}", turn_id, self.conversation_id);
+        Some(turn_id)
     }
 
     /// Whether a turn is running.
@@ -530,6 +627,9 @@ impl Recorder {
             return;
         }
         match update {
+            SessionUpdate::CursorUpdate(cursor) => {
+                self.keep_fork_cursor(turn, &cursor).await;
+            }
             SessionUpdate::ToolCall(call) => {
                 self.close_text(turn).await;
                 let item = call.normalize();
@@ -618,9 +718,20 @@ impl Recorder {
                     .map(|(_, item)| item.title.clone())
             })
             .unwrap_or_default();
+        // A plan to approve names itself by kind and carries its text.
+        let plan = request
+            .tool_call
+            .fields
+            .raw_input
+            .as_ref()
+            .and_then(|input| input.get("plan"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         let item = PermissionItem::builder()
             .request_id(uuid::Uuid::new_v4().to_string())
             .title(title)
+            .kind(request.tool_call.fields.kind.as_ref().map(wire_name))
+            .plan(plan)
             .options(
                 request
                     .options

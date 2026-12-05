@@ -12,7 +12,7 @@ use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
-use crate::{Route, Workspace, token};
+use crate::{Route, Titled, Workspace, token};
 
 /// How often relative times are redrawn.
 const TICK: Duration = Duration::from_secs(60);
@@ -154,7 +154,7 @@ impl Workspace {
         let notification = Notification::new(
             conversation.id.0.clone(),
             title.clone(),
-            conversation.title.clone(),
+            conversation.shown_title(),
         );
         let id = conversation.id.clone();
         self.task(async move {

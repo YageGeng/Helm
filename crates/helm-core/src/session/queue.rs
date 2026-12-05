@@ -3,6 +3,10 @@
 
 use std::collections::VecDeque;
 
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ImageContent, TextContent,
+};
+
 use helm_protocol::core::{ImageInput, QueueState, QueuedMessage};
 use helm_protocol::model::ConversationId;
 
@@ -14,6 +18,18 @@ pub(super) struct Outgoing {
 }
 
 impl Outgoing {
+    /// The prompt it makes: its text, then its images.
+    pub(super) fn into_blocks(self) -> Vec<ContentBlock> {
+        std::iter::once(ContentBlock::Text(TextContent::new(self.text)))
+            .chain(self.images.into_iter().map(|image| {
+                ContentBlock::Image(ImageContent::new(
+                    image.data,
+                    image.mime_type,
+                ))
+            }))
+            .collect()
+    }
+
     /// The message going on after a usage limit.
     pub(super) fn continuing() -> Self {
         Self {

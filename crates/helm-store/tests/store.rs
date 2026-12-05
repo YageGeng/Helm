@@ -474,3 +474,71 @@ async fn only_a_last_usage_limit_with_a_continue_time_is_pending() {
         Some(waiting)
     );
 }
+
+#[tokio::test]
+async fn a_fork_copies_only_the_items_before_its_point() {
+    let (store, _) = open("fork").await;
+    let from = store
+        .create_conversation(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .title("chat")
+                .build(),
+        )
+        .await
+        .unwrap();
+    for text in ["one", "two", "three"] {
+        store
+            .append_chat_item(&from.id, message(text))
+            .await
+            .unwrap();
+    }
+    let to = store
+        .fork_conversation(&from, 3, Some("forked-session"))
+        .await
+        .unwrap();
+    assert_ne!(to.id, from.id);
+    assert_eq!(to.title, "chat");
+    assert_eq!(to.acp_session_id.as_deref(), Some("forked-session"));
+    let copied = store.chat_items_after(&to.id, 0, 10).await.unwrap();
+    assert_eq!(
+        copied.iter().map(|item| item.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    // The fork goes on numbering after them.
+    let next = store
+        .append_chat_item(&to.id, message("again"))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 3);
+}
+
+#[tokio::test]
+async fn only_an_untitled_conversation_is_named() {
+    let (store, _) = open("name").await;
+    let untitled = store
+        .create_conversation(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .name_conversation(&untitled.id, "first")
+            .await
+            .unwrap()
+    );
+    // Named once: a later message does not rename it.
+    assert!(
+        !store
+            .name_conversation(&untitled.id, "second")
+            .await
+            .unwrap()
+    );
+    let named = store.conversation(&untitled.id).await.unwrap().unwrap();
+    assert_eq!(named.title, "first");
+}

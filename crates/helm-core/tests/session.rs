@@ -13,8 +13,9 @@ use helm_daemon::Server;
 use helm_protocol::HelmPaths;
 use helm_protocol::core::RpcNotification;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, CoreEvent, GetConfig, Handoff, ListChatItems,
-    ListConversations, RespondPermission, SendMessage, SetConfig,
+    ClientKind, CoreEndpoint, CoreEvent, Delivery, ForkConversation, GetConfig,
+    Handoff, ListChatItems, ListConversations, RespondPermission, SendMessage,
+    SetConfig,
 };
 use helm_protocol::model::{
     ChatContent, ChatItem, ContextUsage, ConversationId, ConversationKind,
@@ -460,6 +461,124 @@ async fn codex_conversation_through_the_core() {
         taker.last_reply()
     );
     drop(taker);
+
+    // 5. Steering: a message sent into a running turn is taken into it,
+    //    and the reply shows it (§5.2).
+    let steered = watcher
+        .client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .project_id(conversation.project_id.clone().expect("project"))
+                .agent_id("codex-acp")
+                .title("steer")
+                .build(),
+        )
+        .await
+        .expect("conversation");
+    let mut steerer = Watcher::connect(&paths, steered.id.clone()).await;
+    steerer
+        .client
+        .call(
+            SendMessage::builder()
+                .conversation_id(steered.id.clone())
+                .text(
+                    "Count from 1 to 40, one number per line, without any \
+                     tools.",
+                )
+                .build(),
+        )
+        .await
+        .expect("turn starts");
+    steerer
+        .until(|content| matches!(content, ChatContent::AgentMessage { .. }))
+        .await;
+    let started = steerer
+        .client
+        .call(
+            SendMessage::builder()
+                .conversation_id(steered.id.clone())
+                .text("Also end your reply with the single word banana.")
+                .delivery(Delivery::Steer)
+                .build(),
+        )
+        .await
+        .expect("steered");
+    assert!(started.queued_id.is_none(), "steer was queued: {started:?}");
+    let end = steerer.turn_end().await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "steer: {end:?}");
+    if !steerer.last_reply().to_lowercase().contains("banana") {
+        // The turn ended before the steer: it went as a turn of its own.
+        steerer.turn_end().await;
+    }
+    assert!(
+        steerer.last_reply().to_lowercase().contains("banana"),
+        "steered reply: {:?}",
+        steerer.last_reply()
+    );
+
+    // 6. Forking before a later message: the fork's agent knows what came
+    //    before it, not the message itself.
+    let end = steerer.turn("Reply with exactly: kiwi").await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "kiwi: {end:?}");
+    let items = steerer
+        .client
+        .call(ListChatItems {
+            conversation_id: steered.id.clone(),
+            after: Some(0),
+            before: None,
+            limit: 500,
+        })
+        .await
+        .expect("items");
+    let (seq, cursor) = items
+        .iter()
+        .find_map(|item| match ChatContent::try_from(item) {
+            Ok(ChatContent::UserMessage {
+                text, fork_cursor, ..
+            }) if text.contains("kiwi") => Some((item.seq, fork_cursor)),
+            _ => None,
+        })
+        .expect("the kiwi message");
+    assert!(cursor.is_some(), "codex names a fork point before it");
+    drop(steerer);
+    let fork = watcher
+        .client
+        .call(ForkConversation {
+            conversation_id: steered.id.clone(),
+            seq,
+        })
+        .await
+        .expect("forked");
+    assert_ne!(fork.id, steered.id);
+    let copied = watcher
+        .client
+        .call(ListChatItems {
+            conversation_id: fork.id.clone(),
+            after: Some(0),
+            before: None,
+            limit: 500,
+        })
+        .await
+        .expect("fork items");
+    assert!(
+        !copied.is_empty() && copied.iter().all(|item| item.seq < seq),
+        "fork copies only what came before: {copied:?}"
+    );
+    let mut forker = Watcher::connect(&paths, fork.id.clone()).await;
+    let end = forker
+        .turn(
+            "List every fruit word that appears in this conversation so far, \
+             lowercase, comma separated, nothing else.",
+        )
+        .await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "fork: {end:?}");
+    let reply = forker.last_reply().to_lowercase();
+    assert!(
+        reply.contains("banana") && !reply.contains("kiwi"),
+        "fork remembers: {reply:?}"
+    );
+    drop(forker);
 
     core.stop().await;
     let _ = stop_daemon.send(());

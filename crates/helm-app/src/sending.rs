@@ -22,7 +22,7 @@ fn small_button(
         .px(px(8.0))
         .justify_center()
         .rounded(px(6.0))
-        .hover(|s| s.bg(move || theme().background.opacity(0.16)))
+        .hover(|s| s.bg(token("fill")))
         .label(t!(caption))
         .on_press(on_press)
         .child(text(t!(caption)).text_size(px(13.0)))
@@ -225,19 +225,24 @@ impl ChatPane {
                     .min_w(px(200.0))
                     .p(px(4.0))
                     .rounded(px(8.0))
-                    .bg(move || theme().foreground)
-                    .text_color(move || theme().background)
-                    .shadow_lg()
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(token("surface"))
+                    .shadow_md()
                     .child(
                         text(t!("发送方式"))
                             .text_size(px(11.0))
-                            .opacity(0.7)
+                            .text_color(token("text-muted"))
                             .px(px(8.0))
                             .py(px(2.0)),
                     )
                     .child(small_button("中断", move || {
                         close();
                         self.cancel_turn();
+                    }))
+                    .child(small_button("插话", move || {
+                        close();
+                        self.send_draft(Delivery::Steer);
                     }))
                     .child(small_button("回合结束后发送", move || {
                         close();

@@ -88,10 +88,22 @@ mod tests {
 
     /// The literal keys of every `t!("...")` in the crate's sources.
     fn literal_keys() -> Vec<String> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Module folders (`chat/`) hold sources too.
+        let mut dirs = vec![src];
+        let mut files = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).expect("src lists") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
         let mut keys = Vec::new();
-        for entry in std::fs::read_dir(dir).expect("src lists") {
-            let path = entry.expect("an entry").path();
+        for path in files {
             // This file only names the macro, in comments and in this test.
             if path.ends_with("language.rs") {
                 continue;

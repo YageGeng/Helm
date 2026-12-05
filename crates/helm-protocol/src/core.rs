@@ -138,6 +138,9 @@ pub enum Delivery {
     AfterTurn,
     /// Stop the running turn, then send it.
     Interrupt,
+    /// Add it to the running turn, which goes on with it in mind
+    /// (`_session/steering`); an agent that cannot is interrupted instead.
+    Steer,
 }
 
 /// Params of `chat.send`: starts a turn with the user's text.
@@ -624,6 +627,17 @@ pub struct Handoff {
     pub note: Option<String>,
 }
 
+/// Params of `conversation.fork`: a new conversation whose history is
+/// this one's before user message `seq`, to send that message again,
+/// changed (`docs/specs/M5-accounts.md` §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkConversation {
+    /// The conversation forked.
+    pub conversation_id: ConversationId,
+    /// The user message it forks before.
+    pub seq: i64,
+}
+
 /// Params of `conversation.cancel_resume`: the core does not go on by
 /// itself after the conversation's last usage limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -735,6 +749,7 @@ core_methods! {
     SetConversationAccount => "conversation.set_account", Conversation;
     CancelResume => "conversation.cancel_resume", Ack;
     Handoff => "conversation.handoff", Conversation;
+    ForkConversation => "conversation.fork", Conversation;
     ListQuotas => "account.quotas", Vec<AccountQuota>;
     RefreshQuotas => "account.quota_refresh", Vec<AccountQuota>;
 }

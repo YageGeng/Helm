@@ -1,9 +1,11 @@
 //! The chat page: a conversation's items as they stream in, the
 //! permission dock and the composer (`docs/specs/M2-session.md` §2.7).
 
+mod markdown;
+
 use helm_protocol::core::{
-    CancelResume, CancelTurn, CoreEvent, Delivery, ListChatItems,
-    RespondPermission, RpcNotification, SendMessage,
+    CancelResume, CancelTurn, CoreEvent, Delivery, ForkConversation,
+    ListChatItems, RespondPermission, RpcNotification, SendMessage,
 };
 use helm_protocol::model::{
     ChatContent, ChatItem, ConversationId, PermissionChoice, PermissionItem,
@@ -20,7 +22,9 @@ use typed_builder::TypedBuilder;
 use crate::accounts::Wait;
 use crate::images::PendingImage;
 use crate::ui::Tone;
-use crate::{BODY, Icon, Route, SMALL, TITLE_BAR, Workspace, token, ui};
+use crate::{
+    BODY, Icon, Route, SMALL, TITLE_BAR, Titled, Workspace, token, ui,
+};
 
 /// Reading column width (`--page-reading`).
 pub(crate) const PAGE_READING: f32 = 800.0;
@@ -82,6 +86,12 @@ pub(crate) struct ChatPane {
     /// Why the last request failed, shown above the composer.
     #[builder(default = signal(None))]
     pub(crate) notice: Signal<Option<String>>,
+    /// The scroll view of the stream.
+    #[builder(default = element_ref())]
+    log_scroll: ElementRef,
+    /// The stream is scrolled to its end, so new items keep it there.
+    #[builder(default = signal(true))]
+    pinned: Signal<bool>,
 }
 
 /// A column's loaded chat items by seq, each stamped by the write that
@@ -363,6 +373,7 @@ impl ChatPane {
     /// and pasted images belong to the column, so they are cleared too.
     pub(crate) fn open(self, id: ConversationId) {
         self.conversation.set(Some(id.clone()));
+        self.pinned.set(true);
         self.edit_log(|log| *log = ChatLog::default());
         self.notice.set(None);
         self.context.set(None);
@@ -576,51 +587,70 @@ impl ChatPane {
             .flex_1()
             .child(self.chat_header())
             .child(
-                scroll().flex_1().child(
-                    view()
-                        .w_full()
-                        .max_w(px(PAGE_READING))
-                        .self_center()
-                        .px(px(16.0))
-                        .pt(px(16.0))
-                        .pb(px(16.0))
-                        .gap(px(12.0))
-                        .child(when(
-                            move || self.has_older(),
-                            move || {
-                                ui::button(
-                                    t!("加载更早的消息"),
-                                    None,
-                                    Tone::Ghost,
-                                    move || self.load_older(),
-                                )
-                                .self_center()
-                            },
-                        ))
-                        .child(each(
-                            move || self.chat.get(),
-                            |(seq, _)| *seq,
-                            move |row, _| {
-                                let seq = row.with_untracked(|(seq, _)| *seq);
-                                let kind = self.log.with(|log| {
-                                    log.get(seq)
-                                        .map(|item| item.kind.clone())
-                                        .unwrap_or_default()
-                                });
-                                // Parsed again only when this row's stamp
-                                // changes.
-                                let content = computed(move || {
-                                    row.with(|_| ());
-                                    self.log.with(|log| {
-                                        log.get(seq).and_then(|item| {
-                                            ChatContent::try_from(item).ok()
+                scroll()
+                    .flex_1()
+                    .element_ref(&self.log_scroll)
+                    // Pinned while the end is in view: scrolling up to read
+                    // stops new items from pulling the view down.
+                    .on_scroll(move |event: &ScrollEvent| {
+                        let end = event.offset.y.0 + event.size.height.0;
+                        self.pinned.set(
+                            end >= event.content_size.height.0 - PIN_SLACK,
+                        );
+                    })
+                    .child(
+                        view()
+                            // Laid out anew once items arrive or stream: keep
+                            // the end in view while pinned.
+                            .on_layout(move |_: &Bounds<Points>| {
+                                if self.pinned.get_untracked() {
+                                    self.log_scroll.scroll_to_end(false);
+                                }
+                            })
+                            .w_full()
+                            .max_w(px(PAGE_READING))
+                            .self_center()
+                            .px(px(16.0))
+                            .pt(px(16.0))
+                            .pb(px(16.0))
+                            .gap(px(12.0))
+                            .child(when(
+                                move || self.has_older(),
+                                move || {
+                                    ui::button(
+                                        t!("加载更早的消息"),
+                                        None,
+                                        Tone::Ghost,
+                                        move || self.load_older(),
+                                    )
+                                    .self_center()
+                                },
+                            ))
+                            .child(each(
+                                move || self.chat.get(),
+                                |(seq, _)| *seq,
+                                move |row, _| {
+                                    let seq =
+                                        row.with_untracked(|(seq, _)| *seq);
+                                    let kind = self.log.with(|log| {
+                                        log.get(seq)
+                                            .map(|item| item.kind.clone())
+                                            .unwrap_or_default()
+                                    });
+                                    // Parsed again only when this row's stamp
+                                    // changes.
+                                    let content = computed(move || {
+                                        row.with(|_| ());
+                                        self.log.with(|log| {
+                                            log.get(seq).and_then(|item| {
+                                                ChatContent::try_from(item).ok()
+                                            })
                                         })
-                                    })
-                                });
-                                self.chat_row(&kind, content)
-                            },
-                        )),
-                ),
+                                    });
+                                    self.chat_row(seq, &kind, content)
+                                },
+                            )),
+                    ),
             )
             .child(when(
                 move || self.notice.get().is_some(),
@@ -697,7 +727,7 @@ impl ChatPane {
                 text(move || {
                     self.open_conversation_row()
                         .first()
-                        .map(|c| c.title.clone())
+                        .map(|c| c.shown_title())
                         .unwrap_or_else(|| t!("会话"))
                 })
                 .text_size(px(BODY))
@@ -786,6 +816,7 @@ impl ChatPane {
     /// One item of the stream, styled by its kind.
     fn chat_row(
         self,
+        seq: i64,
         kind: &str,
         content: Memo<Option<ChatContent>>,
     ) -> AnyElement {
@@ -805,6 +836,7 @@ impl ChatPane {
                     .self_end()
                     .items_end()
                     .gap(px(6.0))
+                    .group()
                     .child(when(!images.is_empty(), move || {
                         self.sent_images(images.clone())
                     }))
@@ -822,10 +854,28 @@ impl ChatPane {
                                     .select_text(),
                             ),
                     )
+                    // ACP cannot rewrite a session: editing forks before it.
+                    .child(when(
+                        move || !self.running(),
+                        move || {
+                            // Shown while the pointer is over the message,
+                            // as Antumi's message actions are.
+                            ui::button(
+                                t!("重新编辑"),
+                                None,
+                                Tone::Ghost,
+                                move || self.fork_at(seq),
+                            )
+                            .opacity(0.0)
+                            .group_hover(|s| s.opacity(1.0))
+                        },
+                    ))
                     .into_element()
             }
             "agent_message" => text_view()
-                .markdown(move || Some(SharedString::from(shown())))
+                .markdown(move || {
+                    Some(SharedString::from(markdown::hard_breaks(&shown())))
+                })
                 .selectable(true)
                 .gap(px(8.0))
                 .text_size(px(BODY))
@@ -944,6 +994,37 @@ impl ChatPane {
                     self.cancel_resume();
                 })
             }))
+    }
+
+    /// Forks the open chat before user message `seq` (§5.2), opens the
+    /// fork and puts the message's text in its composer to change.
+    fn fork_at(self, seq: i64) {
+        let Some(conversation_id) = self.open_id_untracked() else {
+            return;
+        };
+        let text = self.log.with(|log| {
+            match log.get(seq).map(ChatContent::try_from) {
+                Some(Ok(ChatContent::UserMessage { text, .. })) => text,
+                _ => String::new(),
+            }
+        });
+        tracing::info!("forking {} before item {}", conversation_id, seq);
+        self.workspace.request(
+            ForkConversation {
+                conversation_id,
+                seq,
+            },
+            self.notice,
+            move |workspace, to| {
+                workspace.task(async move {
+                    workspace.refresh().await;
+                    workspace.open_conversation(to.id.clone());
+                    for pane in workspace.showing(&to.id) {
+                        pane.draft.set(text.clone());
+                    }
+                });
+            },
+        );
     }
 
     /// Stops the open conversation from going on by itself after a limit.
@@ -1245,11 +1326,13 @@ impl ChatPane {
                         text(move || {
                             pending
                                 .get()
-                                .map(|request| {
-                                    t!(
+                                .map(|request| match request.plan {
+                                    // A plan to approve (codex plan mode).
+                                    Some(_) => t!("计划已就绪，是否开始执行？"),
+                                    None => t!(
                                         "需要你确认：%{title}",
                                         title = request.title
-                                    )
+                                    ),
                                 })
                                 .unwrap_or_default()
                         })
@@ -1257,6 +1340,37 @@ impl ChatPane {
                         .text_size(px(BODY))
                         .font_weight(FontWeight::SEMIBOLD),
                     )
+                    .child(when(
+                        move || {
+                            pending.with(|p| {
+                                p.as_ref().is_some_and(|p| p.plan.is_some())
+                            })
+                        },
+                        move || {
+                            scroll()
+                                .max_h(px(320.0))
+                                .mb(px(4.0))
+                                .rounded(px(8.0))
+                                .bg(token("fill"))
+                                .child(
+                                    view()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .label(t!("计划"))
+                                        .child(
+                                            text_view()
+                                                .markdown(move || {
+                                                    pending
+                                                        .get()
+                                                        .and_then(|p| p.plan)
+                                                        .map(SharedString::from)
+                                                })
+                                                .selectable(true)
+                                                .text_size(px(BODY)),
+                                        ),
+                                )
+                        },
+                    ))
                     .child(each(
                         move || {
                             pending
@@ -1458,6 +1572,9 @@ impl ChatPane {
             )
     }
 }
+
+/// How near the end, in points, the stream counts as scrolled to its end.
+const PIN_SLACK: f32 = 48.0;
 
 #[cfg(test)]
 mod tests {

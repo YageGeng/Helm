@@ -6,6 +6,7 @@ mod agent;
 mod attachment;
 mod config;
 pub(crate) mod daemon;
+mod fork;
 mod handoff;
 mod limits;
 mod queue;
@@ -23,8 +24,8 @@ use helm_protocol::core::{
 };
 use helm_protocol::daemon::{Kill, List};
 use helm_protocol::model::{
-    ChatContent, ConfigOption, ConversationId, StopReason, TurnEnd,
-    UsageLimitItem,
+    ChatContent, ConfigOption, Conversation, ConversationId, ConversationKind,
+    StopReason, TurnEnd, UsageLimitItem,
 };
 use helm_store::{Store, now_ms};
 use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
@@ -69,6 +70,11 @@ enum SessionCommand {
     },
     /// Report what the agent offers to set.
     Config { reply: Reply<Vec<ConfigOption>> },
+    /// Fork the agent's session at a cursor; the new session's id.
+    Fork {
+        cursor: String,
+        reply: Reply<String>,
+    },
     /// Choose a setting's value.
     SetConfig {
         config_id: String,
@@ -94,6 +100,9 @@ impl SessionCommand {
                 let _ = reply.send(Err(error));
             }
             Self::Config { reply } | Self::SetConfig { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Fork { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
         }
@@ -238,6 +247,72 @@ impl Sessions {
                 );
             }
         }
+    }
+
+    /// Waits up to [`agent::EXIT_WAIT`] until no agent process of
+    /// `conversation_id` runs; a wait that fails or times out is logged.
+    async fn agent_gone(&self, conversation_id: &ConversationId) {
+        let Ok(daemon) = self.daemon().await else {
+            return;
+        };
+        let owner = format!("conversation:{conversation_id}");
+        let deadline = tokio::time::Instant::now() + agent::EXIT_WAIT;
+        loop {
+            let running = match daemon.client().call(List {}).await {
+                Ok(list) => list.processes.iter().any(|info| {
+                    info.owner.as_deref() == Some(&owner) && info.exit.is_none()
+                }),
+                Err(error) => {
+                    tracing::warn!(
+                        "listing agents of {} failed: {}",
+                        conversation_id,
+                        error
+                    );
+                    return;
+                }
+            };
+            if !running {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    "the agent of {} did not exit within {} s",
+                    conversation_id,
+                    agent::EXIT_WAIT.as_secs()
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Conversation `id`, which `action` (a fork, a handoff) needs to be an
+    /// idle chat: a task has exactly one conversation, and a running turn
+    /// would go on in the old one.
+    async fn idle_chat(
+        &self,
+        id: &ConversationId,
+        action: &str,
+    ) -> Result<Conversation, RpcError> {
+        let conversation =
+            self.store.conversation(id).await?.ok_or_else(|| {
+                RpcError::new(RpcError::NOT_FOUND, format!("conversation {id}"))
+            })?;
+        if conversation.kind != ConversationKind::Chat {
+            tracing::warn!("{} is not a chat: no {}", id, action);
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("only a chat takes a {action}"),
+            ));
+        }
+        if conversation.status.is_busy() {
+            tracing::info!("{} is busy: no {} until its turn ends", id, action);
+            return Err(RpcError::new(
+                RpcError::CONVERSATION_BUSY,
+                format!("{action} after the turn"),
+            ));
+        }
+        Ok(conversation)
     }
 
     /// The daemon, connected (and started) on first use.
