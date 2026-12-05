@@ -13,12 +13,12 @@ use helm_daemon::Server;
 use helm_protocol::HelmPaths;
 use helm_protocol::core::RpcNotification;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, CoreEvent, GetConfig, ListChatItems,
+    ClientKind, CoreEndpoint, CoreEvent, GetConfig, Handoff, ListChatItems,
     ListConversations, RespondPermission, SendMessage, SetConfig,
 };
 use helm_protocol::model::{
-    ChatContent, ChatItem, ConversationId, ConversationKind, NewConversation,
-    NewProject, PermissionItem, StopReason, TurnEnd,
+    ChatContent, ChatItem, ContextUsage, ConversationId, ConversationKind,
+    NewConversation, NewProject, PermissionItem, StopReason, TurnEnd,
 };
 use helm_store::Store;
 use tokio::sync::{mpsc, oneshot};
@@ -57,6 +57,8 @@ struct Watcher {
     notifications: mpsc::UnboundedReceiver<RpcNotification>,
     conversation_id: ConversationId,
     items: BTreeMap<i64, ChatItem>,
+    /// The last context usage told for this conversation.
+    context: Option<ContextUsage>,
 }
 
 impl Watcher {
@@ -77,6 +79,7 @@ impl Watcher {
             notifications,
             conversation_id,
             items: BTreeMap::new(),
+            context: None,
         }
     }
 
@@ -90,10 +93,15 @@ impl Watcher {
                     .recv()
                     .await
                     .expect("core stays connected");
-                let Ok(CoreEvent::ChatItem(item)) =
-                    CoreEvent::try_from(notification)
-                else {
-                    continue;
+                let item = match CoreEvent::try_from(notification) {
+                    Ok(CoreEvent::ChatItem(item)) => item,
+                    Ok(CoreEvent::ContextUsage(context))
+                        if context.conversation_id == self.conversation_id =>
+                    {
+                        self.context = Some(context);
+                        continue;
+                    }
+                    _ => continue,
                 };
                 if item.conversation_id != self.conversation_id {
                     continue;
@@ -272,6 +280,26 @@ async fn codex_conversation_through_the_core() {
         .await
         .expect("items");
     assert_eq!(stored, watcher.items.values().cloned().collect::<Vec<_>>());
+    // Its token use is recorded, and the context window was told.
+    let usage = Store::open(&paths.database())
+        .await
+        .expect("store opens beside the core")
+        .usage_of(&conversation.id)
+        .await
+        .expect("usage");
+    assert!(
+        usage.first().is_some_and(|turn| turn.input_tokens > 0
+            && turn.output_tokens > 0),
+        "usage: {usage:?}"
+    );
+    assert!(
+        watcher
+            .context
+            .as_ref()
+            .is_some_and(|c| c.used > 0 && c.size > 0),
+        "context: {:?}",
+        watcher.context
+    );
 
     // 2. A write in read-only mode asks first; refusing it ends the turn
     //    normally and leaves no file.
@@ -369,6 +397,69 @@ async fn codex_conversation_through_the_core() {
         "recall: {:?}",
         watcher.last_reply()
     );
+
+    // 4. Handing over: a file of what was said, and a new conversation of
+    //    the same project whose first message points at it; the new agent
+    //    reads it and knows what the first one said.
+    let to = watcher
+        .client
+        .call(Handoff {
+            conversation_id: conversation.id.clone(),
+            agent_id: "codex-acp".into(),
+            note: Some(
+                "Then reply with only the single word the user asked the \
+                 earlier agent to reply with exactly."
+                    .into(),
+            ),
+        })
+        .await
+        .expect("handed over");
+    assert_eq!(to.project_id, conversation.project_id);
+    assert_ne!(to.id, conversation.id);
+    let mut taker = Watcher::connect(&paths, to.id.clone()).await;
+    let end = taker.turn_end().await;
+    assert_eq!(
+        end.stop_reason,
+        StopReason::EndTurn,
+        "handoff turn: {end:?}"
+    );
+    // Sent before this client connected: read it from the log.
+    let first = taker
+        .client
+        .call(ListChatItems {
+            conversation_id: to.id.clone(),
+            after: Some(0),
+            before: None,
+            limit: 500,
+        })
+        .await
+        .expect("items")
+        .iter()
+        .find_map(|item| match ChatContent::try_from(item) {
+            Ok(ChatContent::UserMessage { text, .. }) => Some(text),
+            _ => None,
+        })
+        .expect("the handoff message was sent");
+    let file = paths
+        .handoffs()
+        .read_dir()
+        .expect("handoffs folder")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| first.contains(&path.display().to_string()))
+        .expect("the first message names the handoff file");
+    let written = std::fs::read_to_string(&file).expect("handoff file");
+    assert!(
+        written.contains("## 用户")
+            && written.contains("Reply with exactly: pong"),
+        "handoff file: {written}"
+    );
+    assert!(
+        taker.last_reply().to_lowercase().contains("pong"),
+        "taker: {:?}",
+        taker.last_reply()
+    );
+    drop(taker);
 
     core.stop().await;
     let _ = stop_daemon.send(());

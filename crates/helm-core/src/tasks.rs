@@ -12,8 +12,7 @@ use helm_protocol::core::{
     WorkDir,
 };
 use helm_protocol::model::{
-    ConversationKind, ConversationStatus, NewConversation, NewTask, Task,
-    TaskId, TaskStatus,
+    ConversationKind, NewConversation, NewTask, Task, TaskId, TaskStatus,
 };
 use helm_store::Store;
 use tokio::sync::broadcast;
@@ -204,14 +203,11 @@ impl Tasks {
         let Some(conversation_id) = &task.conversation_id else {
             return Ok(false);
         };
-        Ok(self.store.conversation(conversation_id).await?.is_some_and(
-            |conversation| {
-                matches!(
-                    conversation.status,
-                    ConversationStatus::Running | ConversationStatus::Waiting
-                )
-            },
-        ))
+        Ok(self
+            .store
+            .conversation(conversation_id)
+            .await?
+            .is_some_and(|conversation| conversation.status.is_busy()))
     }
 
     /// `task.submit`: running → review, between turns.

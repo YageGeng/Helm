@@ -2,10 +2,12 @@
 //! filtered or joined. M1 holds projects, conversations and the chat item
 //! log.
 
+mod account;
 mod chat_item;
 mod conversation;
 mod project;
 mod task;
+mod usage;
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,9 +19,9 @@ use sqlx::sqlite::{
 };
 
 pub use helm_protocol::model::{
-    ChatItem, Conversation, ConversationId, ConversationKind,
-    ConversationStatus, NewChatItem, NewConversation, NewProject, Project,
-    ProjectId,
+    Account, AccountId, ChatItem, Conversation, ConversationId,
+    ConversationKind, ConversationStatus, NewChatItem, NewConversation,
+    NewProject, Project, ProjectId,
 };
 
 /// How long a write waits for another connection's lock before failing.
@@ -56,7 +58,7 @@ impl From<StoreError> for helm_protocol::core::RpcError {
 }
 
 /// The current time in Unix milliseconds, as every timestamp is stored.
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)

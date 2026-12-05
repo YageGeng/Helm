@@ -103,6 +103,9 @@ fn chat_page_runs_a_codex_conversation() {
         .expect("app in background");
     app.wait_for_within("text:/^pong\\.?$/i", TURN)
         .expect("reply shown");
+    // The agent told how full its context window is (M5 §3.7).
+    app.wait_for_within("text:/^上下文 \\d+%/", TURN)
+        .expect("context usage shown in the header");
     app.wait_until("first turn ends", TURN, |screen| {
         screen.count(TURN_ENDS).unwrap_or(0) == 1
     })
@@ -199,6 +202,15 @@ fn chat_page_runs_a_codex_conversation() {
         .expect("attachments kept")
         .count();
     assert_eq!(kept, 1, "the image is kept once");
+
+    // An idle chat offers 移交, which lists the installed agents; pressing
+    // it again closes the list.
+    app.press("label:移交").expect("handoff list opened");
+    app.wait_for("label:/^移交给 /")
+        .expect("agents to hand over to listed");
+    app.press("label:移交").expect("handoff list closed");
+    app.wait_for_gone("label:/^移交给 /", LOAD)
+        .expect("handoff list gone");
 
     // A command in read-only mode asks first; the model may decline by
     // itself instead, so ask up to three times.

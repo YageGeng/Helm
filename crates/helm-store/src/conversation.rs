@@ -4,8 +4,8 @@ use sqlx::types::Json;
 
 use crate::{Store, StoreError, logged, now_ms};
 use helm_protocol::model::{
-    Conversation, ConversationId, ConversationStatus, NewConversation,
-    ProjectId,
+    AccountId, Conversation, ConversationId, ConversationStatus,
+    NewConversation, ProjectId,
 };
 
 impl Store {
@@ -194,6 +194,41 @@ impl Store {
             serde_json::Value::Object(options).to_string(),
         )
         .await
+    }
+
+    /// Sets the account a conversation's agent runs as; `None` is the
+    /// user's own login.
+    pub async fn set_conversation_account(
+        &self,
+        id: &ConversationId,
+        account_id: Option<&AccountId>,
+        pinned: bool,
+    ) -> Result<(), StoreError> {
+        tracing::info!(
+            "conversation {} runs as account {:?} (chosen by the user: {})",
+            id,
+            account_id,
+            pinned
+        );
+        let result = logged(
+            "setting a conversation's account",
+            sqlx::query(
+                "UPDATE conversations
+                 SET account_id = ?, account_pinned = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(account_id)
+            .bind(pinned)
+            .bind(now_ms())
+            .bind(id)
+            .execute(&self.pool)
+            .await,
+        )?;
+        if result.rows_affected() == 0 {
+            tracing::warn!("conversation {} not found to set its account", id);
+            return Err(StoreError::NotFound(format!("conversation {id}")));
+        }
+        Ok(())
     }
 
     /// Records where a conversation's agent works: its worktree (`None`

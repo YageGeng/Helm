@@ -336,3 +336,141 @@ async fn only_a_pending_task_starts_and_a_refused_start_writes_nothing() {
     let task = store.existing_task(&task.id).await.unwrap();
     assert_eq!(task.start_commit.as_deref(), Some("abc"));
 }
+
+#[tokio::test]
+async fn accounts_round_trip_and_free_their_conversations() {
+    use helm_store::{Account, AccountId};
+
+    let (store, _) = open("accounts").await;
+    let account = Account::builder()
+        .id(AccountId::random())
+        .agent_id("codex-acp")
+        .label("工作号")
+        .home_dir("/tmp/helm-accounts/codex-acp/a".into())
+        .created_at(1)
+        .build();
+    store.create_account(&account).await.unwrap();
+    assert_eq!(
+        store.list_accounts().await.unwrap(),
+        std::slice::from_ref(&account)
+    );
+
+    let renamed = store.rename_account(&account.id, "个人号").await.unwrap();
+    assert_eq!(renamed.label, "个人号");
+    store
+        .set_account_email(&account.id, Some("me@example.invalid"))
+        .await
+        .unwrap();
+    let read = store.account(&account.id).await.unwrap().unwrap();
+    assert_eq!(read.email.as_deref(), Some("me@example.invalid"));
+
+    let conversation = store
+        .create_conversation(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_conversation_account(&conversation.id, Some(&account.id), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.conversations_on_account(&account.id).await.unwrap(),
+        std::slice::from_ref(&conversation.id)
+    );
+    let assigned = store.conversation(&conversation.id).await.unwrap().unwrap();
+    assert!(assigned.account_pinned);
+    // A turn's usage is the account's the conversation runs as.
+    store
+        .record_usage(
+            &helm_protocol::model::TurnUsage::builder()
+                .conversation_id(conversation.id.clone())
+                .input_tokens(3)
+                .output_tokens(2)
+                .cached_tokens(0)
+                .at(1)
+                .build(),
+        )
+        .await
+        .unwrap();
+    let used = store.usage_of(&conversation.id).await.unwrap();
+    assert_eq!(
+        used.first().and_then(|turn| turn.account_id.as_ref()),
+        Some(&account.id)
+    );
+    store.set_account_limited(&account.id, 42).await.unwrap();
+    store.set_account_used(&account.id).await.unwrap();
+    let read = store.account(&account.id).await.unwrap().unwrap();
+    assert_eq!(read.limited_until, Some(42));
+    assert!(read.last_used_at.is_some());
+
+    store.delete_account(&account.id).await.unwrap();
+    assert!(store.list_accounts().await.unwrap().is_empty());
+    let freed = store.conversation(&conversation.id).await.unwrap().unwrap();
+    assert_eq!(freed.account_id, None);
+    assert!(matches!(
+        store.delete_account(&account.id).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.rename_account(&account.id, "x").await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn only_a_last_usage_limit_with_a_continue_time_is_pending() {
+    use helm_protocol::model::{ChatContent, UsageLimitItem};
+
+    let (store, _) = open("resumes").await;
+    let limit = |continue_at| {
+        ChatContent::UsageLimit(UsageLimitItem {
+            resets_at: Some(1),
+            switched_to: None,
+            continue_at,
+        })
+        .into_new_item(None)
+    };
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let conversation = store
+            .create_conversation(
+                NewConversation::builder()
+                    .kind(ConversationKind::Chat)
+                    .agent_id("codex-acp")
+                    .build(),
+            )
+            .await
+            .unwrap();
+        ids.push(conversation.id);
+    }
+    let [waiting, settled, cancelled] = ids.as_slice() else {
+        unreachable!("three conversations");
+    };
+    store
+        .append_chat_item(waiting, limit(Some(5)))
+        .await
+        .unwrap();
+    store
+        .append_chat_item(settled, limit(Some(5)))
+        .await
+        .unwrap();
+    store
+        .append_chat_item(settled, message("go on"))
+        .await
+        .unwrap();
+    store
+        .append_chat_item(cancelled, limit(None))
+        .await
+        .unwrap();
+
+    let pending = store.pending_resumes().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending.first().map(|item| &item.conversation_id),
+        Some(waiting)
+    );
+}

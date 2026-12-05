@@ -2,8 +2,10 @@
 //! 127.0.0.1 (see `docs/specs/M1-core-shell.md`) and runs their
 //! conversations' agent sessions (`docs/specs/M2-session.md`).
 
+mod accounts;
 mod files;
 mod git;
+mod quotas;
 mod session;
 mod tasks;
 mod terminals;
@@ -19,13 +21,15 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    Ack, AgentInfo, CORE_PROTOCOL_VERSION, CancelTask, CancelTurn,
-    CleanWorktree, CloseTerminal, CoreEndpoint, CoreEvent, CoreMethod,
-    DeleteTask, GetConfig, GetGitStatus, GetQueue, GetTaskChanges, GetTaskDiff,
-    GitCommit, ListAgents, ListChatItems, ListConversations, ListDirFiles,
-    ListFiles, ListProjects, ListTasks, MoveTask, OpenTerminal, ReadFile,
-    ReopenTask, ResizeTerminal, RespondPermission, RpcError, RpcNotification,
-    RpcOutcome, RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
+    Ack, AddAccount, AgentInfo, CORE_PROTOCOL_VERSION, CancelResume,
+    CancelTask, CancelTurn, CleanWorktree, CloseTerminal, CoreEndpoint,
+    CoreEvent, CoreMethod, DeleteAccount, DeleteTask, GetConfig, GetGitStatus,
+    GetQueue, GetTaskChanges, GetTaskDiff, GitCommit, Handoff, ListAccounts,
+    ListAgents, ListChatItems, ListConversations, ListDirFiles, ListFiles,
+    ListProjects, ListQuotas, ListTasks, LoginAccount, MoveTask, OpenTerminal,
+    ReadFile, RefreshQuotas, RenameAccount, ReopenTask, ResizeTerminal,
+    RespondPermission, RpcError, RpcNotification, RpcOutcome, RpcRequest,
+    RpcResponse, SendMessage, SendQueued, SetConfig, SetConversationAccount,
     StartTask, SubmitTask, SystemHello, SystemHelloResult, Unqueue, UpdateTask,
     WriteFile, WriteTerminal,
 };
@@ -179,12 +183,19 @@ impl CoreServer {
     /// `core.json`. Agent sessions start on their first message.
     pub async fn run(self, store: Store, shutdown: impl Future<Output = ()>) {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        let sessions = Arc::new(session::Sessions::new(
+        let quotas = Arc::new(quotas::Quotas::new(
             self.paths.clone(),
             store.clone(),
             events.clone(),
         ));
+        let sessions = Arc::new(session::Sessions::new(
+            self.paths.clone(),
+            store.clone(),
+            events.clone(),
+            Arc::clone(&quotas),
+        ));
         sessions.interrupt_stale().await;
+        sessions.restore_resumes().await;
         let tasks = tasks::Tasks::new(
             self.paths.clone(),
             store.clone(),
@@ -193,9 +204,19 @@ impl CoreServer {
         );
         let terminals =
             terminals::Terminals::new(Arc::clone(&sessions), events.clone());
+        let poller = quotas.poll();
+        let accounts = Arc::new(accounts::Accounts::new(
+            self.paths.clone(),
+            store.clone(),
+            events.clone(),
+            Arc::clone(&sessions),
+            Arc::clone(&quotas),
+        ));
         let service = Arc::new(CoreService {
             store,
             sessions,
+            accounts,
+            quotas,
             tasks,
             terminals,
             events,
@@ -222,6 +243,7 @@ impl CoreServer {
             }
         }
         tracing::info!("core shutting down");
+        poller.abort();
         service.sessions.shutdown().await;
         if let Err(error) = std::fs::remove_file(&self.endpoint_file) {
             tracing::warn!(
@@ -262,6 +284,8 @@ fn tokens_match(expected: &str, given: &str) -> bool {
 struct CoreService {
     store: Store,
     sessions: Arc<session::Sessions>,
+    accounts: Arc<accounts::Accounts>,
+    quotas: Arc<quotas::Quotas>,
     tasks: tasks::Tasks,
     terminals: terminals::Terminals,
     /// What every connection forwards to its client.
@@ -586,6 +610,73 @@ impl CoreService {
             SetConfig::NAME => {
                 self.handle(params, async |service, set: SetConfig| {
                     service.sessions.set_config(set).await
+                })
+                .await
+            }
+            ListAccounts::NAME => {
+                self.handle(params, async |service, _: ListAccounts| {
+                    service.accounts.list().await
+                })
+                .await
+            }
+            AddAccount::NAME => {
+                self.handle(params, async |service, add: AddAccount| {
+                    service.accounts.add(add).await
+                })
+                .await
+            }
+            LoginAccount::NAME => {
+                self.handle(params, async |service, login: LoginAccount| {
+                    service.accounts.login(&service.terminals, login).await
+                })
+                .await
+            }
+            RenameAccount::NAME => {
+                self.handle(params, async |service, rename: RenameAccount| {
+                    service.accounts.rename(rename).await
+                })
+                .await
+            }
+            DeleteAccount::NAME => {
+                self.handle(params, async |service, delete: DeleteAccount| {
+                    service.accounts.delete(delete).await
+                })
+                .await
+            }
+            SetConversationAccount::NAME => {
+                self.handle(
+                    params,
+                    async |service, set: SetConversationAccount| {
+                        service.accounts.set_conversation_account(set).await
+                    },
+                )
+                .await
+            }
+            Handoff::NAME => {
+                self.handle(params, async |service, handoff: Handoff| {
+                    service.sessions.handoff(handoff).await
+                })
+                .await
+            }
+            CancelResume::NAME => {
+                self.handle(params, async |service, cancel: CancelResume| {
+                    service
+                        .sessions
+                        .cancel_resume(&cancel.conversation_id)
+                        .await;
+                    Ok(Ack {})
+                })
+                .await
+            }
+            ListQuotas::NAME => {
+                self.handle(params, async |service, _: ListQuotas| {
+                    Ok(service.quotas.list())
+                })
+                .await
+            }
+            RefreshQuotas::NAME => {
+                self.handle(params, async |service, _: RefreshQuotas| {
+                    Ok(service.quotas.refresh_all().await)
                 })
                 .await
             }

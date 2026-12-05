@@ -167,3 +167,152 @@ async fn projects_and_conversations_round_trip() {
     ));
     core.stop().await;
 }
+
+/// Accounts through the RPCs, without any login: `account.add` only
+/// creates the row and an empty directory, so nothing here reads or links
+/// a real agent configuration.
+#[tokio::test]
+async fn accounts_are_added_renamed_assigned_and_deleted() {
+    use helm_protocol::core::{
+        AddAccount, CancelResume, CoreEvent, DeleteAccount, ListAccounts,
+        ListQuotas, RefreshQuotas, RenameAccount, SetConversationAccount,
+    };
+
+    let core = TestCore::start("accounts").await;
+    let (client, mut notifications) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+
+    let account = client
+        .call(AddAccount {
+            agent_id: "codex-acp".into(),
+            label: " 工作号 ".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(account.label, "工作号");
+    assert_eq!(account.email, None);
+    assert_eq!(
+        account.home_dir,
+        core.paths
+            .accounts_dir()
+            .join("codex-acp")
+            .join(&account.id.0)
+    );
+    assert!(account.home_dir.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&account.home_dir).unwrap().count(),
+        0,
+        "nothing is linked before a login or launch"
+    );
+    let mode = std::fs::metadata(core.paths.accounts_dir())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    // Every change is told with the whole list.
+    let told = loop {
+        let notification = notifications.recv().await.expect("notified");
+        if let Ok(CoreEvent::AccountsChanged(all)) =
+            CoreEvent::try_from(notification)
+        {
+            break all;
+        }
+    };
+    assert_eq!(told, vec![account.clone()]);
+
+    // Agents without accounts and blank names are refused.
+    for (agent_id, label) in [("gemini", "x"), ("codex-acp", "  ")] {
+        let refused = client
+            .call(AddAccount {
+                agent_id: agent_id.into(),
+                label: label.into(),
+            })
+            .await;
+        assert!(matches!(
+            refused,
+            Err(CoreClientError::Rpc(error))
+                if error.code == RpcError::INVALID_PARAMS
+        ));
+    }
+
+    let renamed = client
+        .call(RenameAccount {
+            account_id: account.id.clone(),
+            label: "个人号".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.label, "个人号");
+
+    // Without a credential file the quota is never asked for, so no
+    // request leaves and there is no reading.
+    assert!(client.call(RefreshQuotas {}).await.unwrap().is_empty());
+    assert!(client.call(ListQuotas {}).await.unwrap().is_empty());
+
+    let codex = client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    let assigned = client
+        .call(SetConversationAccount {
+            conversation_id: codex.id.clone(),
+            account_id: Some(account.id.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(assigned.account_id, Some(account.id.0.clone()));
+    assert!(assigned.account_pinned, "a chosen account is not moved off");
+    // Nothing waits to go on, so cancelling does nothing.
+    client
+        .call(CancelResume {
+            conversation_id: codex.id.clone(),
+        })
+        .await
+        .unwrap();
+    // Another agent's conversation cannot run as it.
+    let claude = client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("claude-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    let refused = client
+        .call(SetConversationAccount {
+            conversation_id: claude.id,
+            account_id: Some(account.id.clone()),
+        })
+        .await;
+    assert!(matches!(
+        refused,
+        Err(CoreClientError::Rpc(error))
+            if error.code == RpcError::INVALID_PARAMS
+    ));
+
+    client
+        .call(DeleteAccount {
+            account_id: account.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(client.call(ListAccounts {}).await.unwrap().is_empty());
+    assert!(!account.home_dir.exists());
+    let freed = client
+        .call(ListConversations { project_id: None })
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == codex.id)
+        .unwrap();
+    assert_eq!(freed.account_id, None);
+    core.stop().await;
+}

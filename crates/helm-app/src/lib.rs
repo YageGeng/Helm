@@ -3,10 +3,12 @@
 //! sidebar (collapsible to a rail, resizable), the page, an optional right
 //! panel and a status bar; projects and conversations come from the core.
 
+mod accounts;
 mod agents;
 mod board;
 mod chat;
 mod core_link;
+mod handoff;
 mod images;
 mod inspector;
 mod language;
@@ -160,6 +162,7 @@ enum Route {
     Tasks,
     Task(helm_protocol::model::TaskId),
     Conversation(ConversationId),
+    Settings,
 }
 
 impl Route {
@@ -176,6 +179,7 @@ impl Route {
             Self::Tasks => t!("任务"),
             Self::Task(_) => t!("任务"),
             Self::Conversation(_) => t!("会话"),
+            Self::Settings => t!("设置"),
         }
     }
 
@@ -187,6 +191,7 @@ impl Route {
             Self::Agents => Icon::Squad,
             Self::Tasks | Self::Task(_) => Icon::Board,
             Self::Conversation(_) => Icon::Chat,
+            Self::Settings => Icon::Gear,
         }
     }
 }
@@ -262,6 +267,9 @@ struct Workspace {
     /// The diff open in the right panel.
     #[builder(default = signal(None))]
     file_diff: Signal<Option<helm_protocol::core::FileDiff>>,
+    /// Settings → 账号.
+    #[builder(default = accounts::AccountBook::builder().build())]
+    accounts: accounts::AccountBook,
     /// The right panel's file, terminal and Git tabs.
     #[builder(default = workbench::Bench::builder().build())]
     bench: workbench::Bench,
@@ -332,6 +340,7 @@ impl Workspace {
                     self.refresh().await;
                     self.load_agents().await;
                     self.load_tasks().await;
+                    self.load_accounts().await;
                 }
                 Err(error) => {
                     tracing::error!("shell cannot reach the core: {}", error);
@@ -944,6 +953,10 @@ impl Workspace {
                 move || self.task_page(),
             ))
             .child(when(
+                showing(|route| matches!(route, Route::Settings)),
+                move || self.settings_page(),
+            ))
+            .child(when(
                 showing(|route| {
                     matches!(
                         route,
@@ -1019,6 +1032,9 @@ impl Workspace {
                     )
             }))
             .child(view().flex_1())
+            .child(ui::tool(Icon::Gear, t!("设置"), 24.0, move || {
+                self.route.set(Route::Settings)
+            }))
             .child(switch(
                 Box::new(move || self.language.get().label().to_owned()),
                 Box::new(move || {

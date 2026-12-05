@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
 use crate::model::{
-    ChatItem, ConfigOption, Conversation, ConversationId, NewConversation,
-    NewProject, NewTask, Project, ProjectId, Task, TaskId, TaskStatus,
+    Account, AccountId, AccountQuota, ChatItem, ConfigOption, ContextUsage,
+    Conversation, ConversationId, NewConversation, NewProject, NewTask,
+    Project, ProjectId, Task, TaskId, TaskStatus,
 };
 
 /// Version of the client ↔ core protocol; `system.hello` refuses others.
@@ -576,6 +577,104 @@ pub struct RespondPermission {
     pub option_id: Option<String>,
 }
 
+/// Params of `account.list`: every account, by agent then age.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAccounts {}
+
+/// Params of `account.add`: creates an account and its empty
+/// configuration directory; `account.login` then signs it in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddAccount {
+    pub agent_id: String,
+    pub label: String,
+}
+
+/// Params of `account.login`: opens a terminal running the agent's login
+/// command as this account (`docs/specs/M5-accounts.md` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginAccount {
+    pub account_id: AccountId,
+}
+
+/// Params of `account.rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameAccount {
+    pub account_id: AccountId,
+    pub label: String,
+}
+
+/// Params of `account.delete`: stops the sessions running on it, then
+/// removes it and its directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteAccount {
+    pub account_id: AccountId,
+}
+
+/// Params of `conversation.handoff`: hands a chat over to another agent
+/// in a new conversation of the same project, through a file of what was
+/// said (`docs/specs/M5-accounts.md` §3.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    /// The chat handed over.
+    pub conversation_id: ConversationId,
+    /// The agent that goes on.
+    pub agent_id: String,
+    /// What the user adds for it.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Params of `conversation.cancel_resume`: the core does not go on by
+/// itself after the conversation's last usage limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelResume {
+    /// Which conversation.
+    pub conversation_id: ConversationId,
+}
+
+/// Params of `conversation.set_account`: the account its agent runs as
+/// from the next start, chosen by the user; `None` is 自动: the user's own
+/// login, moved to another account when its quota runs out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetConversationAccount {
+    pub conversation_id: ConversationId,
+    #[serde(default)]
+    pub account_id: Option<AccountId>,
+}
+
+/// How a login terminal ended, as the identity in the account's
+/// directory shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LoginOutcome {
+    /// Signed in as `email`.
+    SignedIn { email: String },
+    /// No identity, but the account had one before: kept as it was.
+    Unchanged,
+    /// No identity on a new account: it was removed.
+    NotSignedIn,
+    /// Another account of the agent is already `email`: this one was
+    /// removed.
+    Duplicate { email: String },
+}
+
+/// Notification `account.login_ended`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginEnded {
+    pub account_id: AccountId,
+    pub outcome: LoginOutcome,
+}
+
+/// Params of `account.quotas`: the last quota reading of every
+/// Helm-managed account that has one (`docs/specs/M5-accounts.md` §3.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListQuotas {}
+
+/// Params of `account.quota_refresh`: reads every account's quota now;
+/// the result is what `account.quotas` then returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshQuotas {}
+
 /// The empty result of methods that only succeed or fail.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {}
@@ -628,6 +727,16 @@ core_methods! {
     GitCommit => "git.commit", GitCommitted;
     Unqueue => "chat.unqueue", Ack;
     SendQueued => "chat.send_queued", TurnStarted;
+    ListAccounts => "account.list", Vec<Account>;
+    AddAccount => "account.add", Account;
+    LoginAccount => "account.login", TerminalOpened;
+    RenameAccount => "account.rename", Account;
+    DeleteAccount => "account.delete", Ack;
+    SetConversationAccount => "conversation.set_account", Conversation;
+    CancelResume => "conversation.cancel_resume", Ack;
+    Handoff => "conversation.handoff", Conversation;
+    ListQuotas => "account.quotas", Vec<AccountQuota>;
+    RefreshQuotas => "account.quota_refresh", Vec<AccountQuota>;
 }
 
 /// A notification the core sends, typed.
@@ -659,6 +768,19 @@ pub enum CoreEvent {
     /// A terminal's shell ended.
     #[serde(rename = "terminal.exit")]
     TerminalExit(TerminalExit),
+    /// How full a conversation's context window is, as its agent said;
+    /// also sent again whenever a client reads the conversation's config.
+    #[serde(rename = "conversation.usage")]
+    ContextUsage(ContextUsage),
+    /// The accounts changed; every account, as `account.list` returns.
+    #[serde(rename = "accounts.changed")]
+    AccountsChanged(Vec<Account>),
+    /// A login terminal ended and its identity was read.
+    #[serde(rename = "account.login_ended")]
+    LoginEnded(LoginEnded),
+    /// An account's quota was read.
+    #[serde(rename = "account.quota")]
+    AccountQuota(AccountQuota),
 }
 
 impl From<CoreEvent> for RpcNotification {

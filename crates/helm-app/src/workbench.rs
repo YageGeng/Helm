@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use helm_protocol::core::{
     CloseTerminal, FileText, GetGitStatus, GitCommit, GitStatus, ListDirFiles,
-    OpenTerminal, ReadFile, ResizeTerminal, TerminalExit, TerminalOutput,
-    WorkDir, WriteFile, WriteTerminal,
+    OpenTerminal, ReadFile, ResizeTerminal, TerminalExit, TerminalOpened,
+    TerminalOutput, WorkDir, WriteFile, WriteTerminal,
 };
 use nsh_base::{
     DiffLayout, Terminal, TerminalApi, TerminalEvent, editor, input, terminal,
@@ -64,11 +64,12 @@ impl PanelTab {
     }
 }
 
-/// The open terminal: its id and the folder it runs in.
+/// The open terminal: its id and the folder it runs in; `dir` is `None`
+/// for a terminal of no folder (an account's login), shown on any page.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OpenShell {
     id: String,
-    dir: WorkDir,
+    dir: Option<WorkDir>,
     cwd: String,
 }
 
@@ -358,39 +359,56 @@ impl Workspace {
                 );
                 return;
             }
-            tracing::info!(
-                "terminal {} opened in {}",
-                opened.terminal_id,
-                opened.cwd
-            );
-            let (keys, mut queued) = mpsc::unbounded_channel::<String>();
-            workspace.bench.keys.with(|slot| *slot = Some(keys));
-            let terminal_id = opened.terminal_id.clone();
-            workspace.task(async move {
-                // Ends when the shell closes and drops the sender.
-                while let Some(data) = queued.recv().await {
-                    let Some(client) = workspace.client() else {
-                        return;
-                    };
-                    let write = WriteTerminal {
-                        terminal_id: terminal_id.clone(),
-                        data,
-                    };
-                    if let Err(error) = client.call(write).await {
-                        tracing::warn!(
-                            "typing into terminal {} failed: {}",
-                            terminal_id,
-                            error
-                        );
-                    }
-                }
-            });
-            workspace.bench.shell.set(Some(OpenShell {
-                id: opened.terminal_id,
-                dir,
-                cwd: opened.cwd,
-            }));
+            workspace.attach_shell(opened, Some(dir));
         });
+    }
+
+    /// Makes `opened` the panel's terminal: keys typed go to it and its
+    /// output shows. `dir` is the folder it belongs to, if any.
+    fn attach_shell(self, opened: TerminalOpened, dir: Option<WorkDir>) {
+        tracing::info!(
+            "terminal {} opened in {}",
+            opened.terminal_id,
+            opened.cwd
+        );
+        let (keys, mut queued) = mpsc::unbounded_channel::<String>();
+        self.bench.keys.with(|slot| *slot = Some(keys));
+        let terminal_id = opened.terminal_id.clone();
+        self.task(async move {
+            // Ends when the shell closes and drops the sender.
+            while let Some(data) = queued.recv().await {
+                let Some(client) = self.client() else {
+                    return;
+                };
+                let write = WriteTerminal {
+                    terminal_id: terminal_id.clone(),
+                    data,
+                };
+                if let Err(error) = client.call(write).await {
+                    tracing::warn!(
+                        "typing into terminal {} failed: {}",
+                        terminal_id,
+                        error
+                    );
+                }
+            }
+        });
+        self.bench.shell.set(Some(OpenShell {
+            id: opened.terminal_id,
+            dir,
+            cwd: opened.cwd,
+        }));
+    }
+
+    /// Shows `opened`, a terminal of no folder, in the right panel's
+    /// terminal tab, replacing the terminal open before.
+    pub(crate) fn show_terminal(self, opened: TerminalOpened) {
+        self.close_shell();
+        self.bench.log.with(String::clear);
+        self.inspector_note.set(None);
+        self.bench.tab.set(PanelTab::Terminal);
+        self.inspector_open.set(true);
+        self.attach_shell(opened, None);
     }
 
     /// Ends the open shell, if any.
@@ -770,13 +788,13 @@ impl Workspace {
         let here = move || {
             let dir = self.work_dir();
             self.bench.shell.with(|shell| {
-                shell
-                    .as_ref()
-                    .is_some_and(|shell| Some(&shell.dir) == dir.as_ref())
+                shell.as_ref().is_some_and(|shell| {
+                    shell.dir.is_none() || shell.dir == dir
+                })
             })
         };
         when(
-            move || self.work_dir().is_some(),
+            move || self.work_dir().is_some() || here(),
             move || {
                 view().flex_1().gap(px(6.0)).child(self.note_line()).child(
                     when(here, move || {

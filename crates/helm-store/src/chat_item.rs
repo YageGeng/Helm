@@ -82,6 +82,24 @@ impl Store {
         })
     }
 
+    /// Usage limits the core still means to go on from: each one that is
+    /// its conversation's last item and has a `continue_at`. Anything
+    /// after it (the user's message, the resumed turn) settled it.
+    pub async fn pending_resumes(&self) -> Result<Vec<ChatItem>, StoreError> {
+        logged(
+            "reading pending resumes",
+            sqlx::query_as(
+                "SELECT * FROM chat_items AS item
+                 WHERE kind = 'usage_limit'
+                   AND json_extract(payload, '$.continue_at') IS NOT NULL
+                   AND seq = (SELECT MAX(seq) FROM chat_items
+                              WHERE conversation_id = item.conversation_id)",
+            )
+            .fetch_all(&self.pool)
+            .await,
+        )
+    }
+
     /// Up to `limit` items after `after_seq`, oldest first: what a client
     /// holding everything up to `after_seq` is missing.
     pub async fn chat_items_after(

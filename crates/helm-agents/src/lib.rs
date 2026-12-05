@@ -6,13 +6,29 @@
 //! isolated per account. Agents run inside the daemon; [`DaemonLines`]
 //! carries their ACP traffic through it.
 
+mod home;
+mod quota;
 mod transport;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use helm_protocol::daemon::Launch;
+use helm_protocol::model::QuotaWindow;
 
+pub use home::AccountHome;
+pub use quota::{QuotaRequest, UsageLimit};
 pub use transport::DaemonLines;
+
+/// How an agent keeps accounts apart (`docs/specs/M5-accounts.md` §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountSupport {
+    /// The variable that points the agent at a configuration directory.
+    pub env: &'static str,
+    /// Its default configuration directory, under the user's home.
+    pub folder: &'static str,
+    /// The command that signs in, program first.
+    pub login: &'static [&'static str],
+}
 
 /// What Helm needs to know about one kind of agent beyond ACP itself.
 pub trait AgentAdapter: Send + Sync {
@@ -41,6 +57,71 @@ pub trait AgentAdapter: Send + Sync {
     /// `account_home` is the isolated configuration directory of the
     /// account to run as; `None` uses the agent's own default login.
     fn launch(&self, cwd: &Path, account_home: Option<&Path>) -> Launch;
+
+    /// How the agent keeps accounts apart; `None` when Helm cannot run it
+    /// as more than the user's own login.
+    fn accounts(&self) -> Option<&'static AccountSupport> {
+        None
+    }
+
+    /// The user's own configuration directory: the agent's variable when
+    /// set, else its folder under `os_home`.
+    fn user_home(&self, os_home: &Path) -> Option<PathBuf> {
+        let support = self.accounts()?;
+        match std::env::var_os(support.env) {
+            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            _ => Some(os_home.join(support.folder)),
+        }
+    }
+
+    /// Creates the account directory `home` and links what all accounts
+    /// share back to `user_home`; safe to run again before every launch.
+    fn prepare_home(
+        &self,
+        home: &Path,
+        _user_home: &Path,
+    ) -> std::io::Result<()> {
+        std::fs::create_dir_all(home)
+    }
+
+    /// Who is signed in to the account in `home`, if anyone.
+    fn account_email(&self, _home: &Path) -> Option<String> {
+        None
+    }
+
+    /// The terminal command that signs the account in `home` in.
+    fn login(&self, home: &Path) -> Option<Launch> {
+        let support = self.accounts()?;
+        let (program, args) = support.login.split_first()?;
+        tracing::info!("{} login runs in {}", self.id(), home.display());
+        Some(
+            Launch::builder()
+                .command(*program)
+                .args(args.iter().map(|arg| (*arg).to_owned()).collect())
+                .cwd(home)
+                .env(
+                    [(support.env.to_owned(), home.display().to_string())]
+                        .into(),
+                )
+                .build(),
+        )
+    }
+
+    /// The request reading the quota of the account in `home`, from its
+    /// own credential file; `None` when it has no token to ask with.
+    fn quota_request(&self, _home: &Path) -> Option<QuotaRequest> {
+        None
+    }
+
+    /// The quota windows in the usage endpoint's reply `body`.
+    fn parse_quota(&self, _body: &serde_json::Value) -> Vec<QuotaWindow> {
+        Vec::new()
+    }
+
+    /// Whether a failed prompt's error `data` says the quota is used up.
+    fn usage_limit(&self, _data: &serde_json::Value) -> Option<UsageLimit> {
+        None
+    }
 }
 
 /// Every agent Helm can run.
@@ -101,6 +182,38 @@ impl AgentAdapter for ClaudeAdapter {
             )
             .build()
     }
+
+    fn accounts(&self) -> Option<&'static AccountSupport> {
+        Some(&AccountSupport {
+            env: "CLAUDE_CONFIG_DIR",
+            folder: ".claude",
+            login: &["claude", "auth", "login"],
+        })
+    }
+
+    fn prepare_home(
+        &self,
+        home: &Path,
+        user_home: &Path,
+    ) -> std::io::Result<()> {
+        AccountHome::new(home, user_home).prepare_claude()
+    }
+
+    fn account_email(&self, home: &Path) -> Option<String> {
+        AccountHome::claude_email(home)
+    }
+
+    fn quota_request(&self, home: &Path) -> Option<QuotaRequest> {
+        QuotaRequest::claude(home)
+    }
+
+    fn parse_quota(&self, body: &serde_json::Value) -> Vec<QuotaWindow> {
+        quota::claude_windows(body)
+    }
+
+    fn usage_limit(&self, data: &serde_json::Value) -> Option<UsageLimit> {
+        UsageLimit::claude(data)
+    }
 }
 
 /// Codex, through `@agentclientprotocol/codex-acp`.
@@ -142,6 +255,38 @@ impl AgentAdapter for CodexAdapter {
                     .collect(),
             )
             .build()
+    }
+
+    fn accounts(&self) -> Option<&'static AccountSupport> {
+        Some(&AccountSupport {
+            env: "CODEX_HOME",
+            folder: ".codex",
+            login: &["codex", "login"],
+        })
+    }
+
+    fn prepare_home(
+        &self,
+        home: &Path,
+        user_home: &Path,
+    ) -> std::io::Result<()> {
+        AccountHome::new(home, user_home).prepare_codex()
+    }
+
+    fn account_email(&self, home: &Path) -> Option<String> {
+        AccountHome::codex_email(home)
+    }
+
+    fn quota_request(&self, home: &Path) -> Option<QuotaRequest> {
+        QuotaRequest::codex(home)
+    }
+
+    fn parse_quota(&self, body: &serde_json::Value) -> Vec<QuotaWindow> {
+        quota::codex_windows(body)
+    }
+
+    fn usage_limit(&self, data: &serde_json::Value) -> Option<UsageLimit> {
+        UsageLimit::codex(data)
     }
 }
 
@@ -236,6 +381,28 @@ mod tests {
             Some("/tmp/helm-account")
         );
         assert!(ClaudeAdapter.launch(cwd, None).env.is_empty());
+    }
+
+    #[test]
+    fn login_runs_as_the_account_and_only_where_supported() {
+        let home = Path::new("/tmp/helm-account");
+        let codex = CodexAdapter.login(home).unwrap();
+        assert_eq!(
+            (codex.command.as_str(), codex.args.as_slice()),
+            ("codex", ["login".to_owned()].as_slice())
+        );
+        assert_eq!(
+            codex.env.get("CODEX_HOME").map(String::as_str),
+            Some("/tmp/helm-account")
+        );
+        let claude = ClaudeAdapter.login(home).unwrap();
+        assert_eq!(claude.args, ["auth", "login"]);
+        assert_eq!(
+            claude.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/helm-account")
+        );
+        assert!(CliAdapter::GEMINI.login(home).is_none());
+        assert!(CliAdapter::GEMINI.user_home(Path::new("/home/x")).is_none());
     }
 
     #[test]

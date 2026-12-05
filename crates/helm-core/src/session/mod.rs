@@ -6,6 +6,8 @@ mod agent;
 mod attachment;
 mod config;
 pub(crate) mod daemon;
+mod handoff;
+mod limits;
 mod queue;
 mod recorder;
 
@@ -21,16 +23,18 @@ use helm_protocol::core::{
 };
 use helm_protocol::daemon::{Kill, List};
 use helm_protocol::model::{
-    ChatContent, ConfigOption, ConversationId, ConversationStatus, StopReason,
-    TurnEnd,
+    ChatContent, ConfigOption, ConversationId, StopReason, TurnEnd,
+    UsageLimitItem,
 };
-use helm_store::Store;
+use helm_store::{Store, now_ms};
 use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
 
 use self::agent::AgentSession;
 use self::daemon::DaemonLink;
+use self::limits::{Pending, Resumes};
 use self::queue::Outgoing;
 use self::recorder::Recorder;
+use crate::quotas::Quotas;
 
 /// Where a command's answer goes.
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
@@ -101,6 +105,10 @@ pub(crate) struct Sessions {
     paths: HelmPaths,
     store: Store,
     events: broadcast::Sender<CoreEvent>,
+    /// The accounts' last quota readings, for moving off a used-up one.
+    quotas: Arc<Quotas>,
+    /// Limits in a row and the go-ons waiting for a reset.
+    resumes: Resumes,
     /// Connected on first use, so a core with no sessions needs no daemon.
     daemon: OnceCell<DaemonLink>,
     live: tokio::sync::Mutex<
@@ -115,11 +123,14 @@ impl Sessions {
         paths: HelmPaths,
         store: Store,
         events: broadcast::Sender<CoreEvent>,
+        quotas: Arc<Quotas>,
     ) -> Self {
         Self {
             paths,
             store,
             events,
+            quotas,
+            resumes: Resumes::default(),
             daemon: OnceCell::new(),
             live: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -172,12 +183,8 @@ impl Sessions {
             return;
         };
         let busy = match self.store.conversation(conversation_id).await {
-            Ok(conversation) => conversation.is_some_and(|conversation| {
-                matches!(
-                    conversation.status,
-                    ConversationStatus::Running | ConversationStatus::Waiting
-                )
-            }),
+            Ok(conversation) => conversation
+                .is_some_and(|conversation| conversation.status.is_busy()),
             Err(error) => {
                 tracing::warn!(
                     "reading {} to stop its agent failed: {}",
@@ -190,6 +197,11 @@ impl Sessions {
         if !busy {
             self.live.lock().await.remove(conversation_id);
         }
+        Self::kill_agent(daemon, conversation_id).await;
+    }
+
+    /// Asks the daemon to stop every agent process of `conversation_id`.
+    async fn kill_agent(daemon: &DaemonLink, conversation_id: &ConversationId) {
         let client = daemon.client();
         let owner = format!("conversation:{conversation_id}");
         let processes = match client.call(List {}).await {
@@ -276,6 +288,10 @@ impl Sessions {
         send: SendMessage,
     ) -> Result<TurnStarted, RpcError> {
         self.known(&send.conversation_id).await?;
+        // The user went on themselves: a waiting go-on would now come out
+        // of nowhere, and the core may go on by itself again.
+        self.cancel_resume(&send.conversation_id).await;
+        self.resumes.settle(&send.conversation_id);
         let (reply, answer) = oneshot::channel();
         let command = SessionCommand::Send {
             message: Outgoing {
@@ -423,6 +439,9 @@ impl Sessions {
         self: &Arc<Self>,
         send: SendQueued,
     ) -> Result<TurnStarted, RpcError> {
+        // The user going on, as in `send`.
+        self.cancel_resume(&send.conversation_id).await;
+        self.resumes.settle(&send.conversation_id);
         let (reply, answer) = oneshot::channel();
         let command = SessionCommand::SendQueued {
             queued_id: send.queued_id.clone(),
@@ -436,6 +455,138 @@ impl Sessions {
             return Err(Self::no_queued(&send.queued_id));
         }
         answer.await.map_err(|_closed| Self::session_gone())?
+    }
+
+    /// Tells clients every account as it now stands.
+    pub(crate) async fn notify_accounts(&self) {
+        match self.store.list_accounts().await {
+            Ok(accounts) => {
+                let _ = self.events.send(CoreEvent::AccountsChanged(accounts));
+            }
+            Err(error) => {
+                tracing::warn!("listing accounts to notify failed: {}", error);
+            }
+        }
+    }
+
+    /// Goes on with `id` at `at` (Unix milliseconds), as limit item `seq`
+    /// announced, unless cancelled before.
+    fn wait_to_resume(
+        self: &Arc<Self>,
+        id: ConversationId,
+        seq: i64,
+        item: UsageLimitItem,
+        at: i64,
+    ) {
+        let delay = std::time::Duration::from_millis(
+            u64::try_from(at - now_ms()).unwrap_or(0),
+        );
+        tracing::info!("{} goes on by itself in {} s", id, delay.as_secs());
+        let sessions = Arc::clone(self);
+        let conversation_id = id.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            sessions.resume(&conversation_id, seq).await;
+        })
+        .abort_handle();
+        self.resumes.wait(&id, Pending { seq, item, timer });
+    }
+
+    /// The timer of limit item `seq` fired: goes on unless cancelled.
+    async fn resume(self: &Arc<Self>, id: &ConversationId, seq: i64) {
+        if self.resumes.fired(id, seq) {
+            self.go_on(id).await;
+        }
+    }
+
+    /// Sends the go-on message of `id` from a task of its own, for its
+    /// session, which answers it, to go on serving meanwhile. A plain
+    /// function: an async one would make the session's future contain
+    /// itself.
+    pub(super) fn go_on_aside(self: &Arc<Self>, id: ConversationId) {
+        let sessions = Arc::clone(self);
+        tokio::spawn(async move { sessions.go_on(&id).await });
+    }
+
+    /// Sends the go-on message after a usage limit, starting the session
+    /// if needed.
+    async fn go_on(self: &Arc<Self>, id: &ConversationId) {
+        tracing::info!("{} goes on after its usage limit", id);
+        let (reply, answer) = oneshot::channel();
+        let command = SessionCommand::Send {
+            message: Outgoing::continuing(),
+            delivery: Delivery::AfterTurn,
+            reply,
+        };
+        if self.command(id, true, command).await.is_err() {
+            tracing::warn!("going on with {} failed: no session", id);
+            return;
+        }
+        match answer.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    "going on with {} failed: {}",
+                    id,
+                    error.message
+                );
+            }
+            Err(_) => {
+                tracing::warn!("going on with {} failed: session ended", id)
+            }
+        }
+    }
+
+    /// `conversation.cancel_resume`, and the user acting: the core no
+    /// longer goes on by itself; the limit item says so.
+    pub(crate) async fn cancel_resume(&self, id: &ConversationId) {
+        let Some(pending) = self.resumes.take(id) else {
+            return;
+        };
+        tracing::info!("cancelled the go-on of {}", id);
+        let item = UsageLimitItem {
+            continue_at: None,
+            ..pending.item
+        };
+        let (_, payload) = ChatContent::UsageLimit(item).into_parts();
+        match self.store.update_chat_item(id, pending.seq, &payload).await {
+            Ok(item) => {
+                let _ = self.events.send(CoreEvent::ChatItem(item));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "marking the go-on of {} cancelled failed: {}",
+                    id,
+                    error
+                );
+            }
+        }
+    }
+
+    /// Sets the timers of the go-ons an earlier core left waiting (§3.5).
+    pub(crate) async fn restore_resumes(self: &Arc<Self>) {
+        let items = match self.store.pending_resumes().await {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::error!("reading waiting go-ons failed: {}", error);
+                return;
+            }
+        };
+        for item in items {
+            let Ok(ChatContent::UsageLimit(limit)) =
+                ChatContent::try_from(&item)
+            else {
+                tracing::warn!(
+                    "limit item {} of {} does not read",
+                    item.seq,
+                    item.conversation_id
+                );
+                continue;
+            };
+            if let Some(at) = limit.continue_at {
+                self.wait_to_resume(item.conversation_id, item.seq, limit, at);
+            }
+        }
     }
 
     /// The error for a queued message no session holds.

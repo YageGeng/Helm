@@ -277,7 +277,7 @@ Antumi 表多，有两个原因：
 - [ ] 确认 Android 原生能力的接法（nshm crate）：前台服务、扫码相机、Keystore。
 - [x] `snow` 跑通 antumi `noise-vectors.json`，XXpsk3 配对握手。（2026-12-03，`crates/helm-link`：两组向量逐字节一致；配对码推导和错误 PSK 被拒都有测试）
 - [x] 用 `agent-client-protocol` 通过 `claude-agent-acp`、`codex-acp` 各完成一轮对话，包括权限请求、取消、`session/load`。（2026-12-03，`crates/helm-agents/examples/acp_probe.rs`、`acp_flows.rs`：两边都通过。拒绝写文件后文件未创建；首个回复片段后取消，回合以 `Cancelled` 结束；新连接加载会话能回放历史）
-- [ ] 逐项核对 Antumi 依赖原生协议的功能在 ACP 下能否实现：回合中途插话、回退、计划审批、额度/用量信息、用 `CLAUDE_CONFIG_DIR`/`CODEX_HOME` 切换账号。做一张能力表，覆盖不了的标为降级。
+- [x] 逐项核对 Antumi 依赖原生协议的功能在 ACP 下能否实现：回合中途插话、回退、计划审批、额度/用量信息、用 `CLAUDE_CONFIG_DIR`/`CODEX_HOME` 切换账号。做一张能力表，覆盖不了的标为降级。（2026-12-04：见 `docs/specs/M5-accounts.md` §1，只有「回退」降级为分叉新会话）
 
 **ACP 实测结果（2026-12-03）**
 
@@ -353,7 +353,7 @@ Antumi 表多，有两个原因：
 
 ### M5 补齐主打功能
 
-- 多账号与额度：按账号隔离配置目录（`CLAUDE_CONFIG_DIR`/`CODEX_HOME`）、额度用完自动换号、到点续跑、移交给另一个 Agent。
+- 多账号与额度：按账号隔离配置目录（`CLAUDE_CONFIG_DIR`/`CODEX_HOME`）、额度用完自动换号、到点续跑、移交给另一个 Agent。（2026-12-04 已完成，见 `docs/specs/M5-accounts.md`；真实换号未验证）
 - 委派（@ 智能体）、我的智能体（角色/模型/技能/MCP）、团队、群聊。
 - 定时与预约、总览页（数字格 + 分类卡片）、用量统计。
 - `helm-mcp`：待办、记忆、委派、终端等 Agent 工具。

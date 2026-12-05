@@ -2,12 +2,12 @@
 //! permission dock and the composer (`docs/specs/M2-session.md` §2.7).
 
 use helm_protocol::core::{
-    CancelTurn, CoreEvent, Delivery, ListChatItems, RespondPermission,
-    RpcNotification, SendMessage,
+    CancelResume, CancelTurn, CoreEvent, Delivery, ListChatItems,
+    RespondPermission, RpcNotification, SendMessage,
 };
 use helm_protocol::model::{
-    ChatContent, ChatItem, ConversationId, ConversationStatus,
-    PermissionChoice, PermissionItem, PermissionOutcome, StopReason,
+    ChatContent, ChatItem, ConversationId, PermissionChoice, PermissionItem,
+    PermissionOutcome, StopReason,
 };
 use nsh_base::{input, text_view, theme};
 use nsh_core::LineHeight;
@@ -17,6 +17,7 @@ use nsh_core::t;
 use tokio::sync::mpsc;
 use typed_builder::TypedBuilder;
 
+use crate::accounts::Wait;
 use crate::images::PendingImage;
 use crate::ui::Tone;
 use crate::{BODY, Icon, Route, SMALL, TITLE_BAR, Workspace, token, ui};
@@ -57,6 +58,9 @@ pub(crate) struct ChatPane {
     /// What the conversation's agent offers to set.
     #[builder(default = signal(Vec::new()))]
     pub(crate) config: Signal<Vec<helm_protocol::model::ConfigOption>>,
+    /// How full the agent's context window is, once the agent says.
+    #[builder(default = signal(None))]
+    context: Signal<Option<helm_protocol::model::ContextUsage>>,
     /// The conversation's queued messages.
     #[builder(default = signal(None))]
     pub(crate) queue: Signal<Option<helm_protocol::core::QueueState>>,
@@ -238,6 +242,7 @@ impl Present for ChatContent {
                     None => reason.to_owned(),
                 }
             }
+            Self::UsageLimit(_) => t!("额度已用完").to_owned(),
         }
     }
 }
@@ -310,6 +315,11 @@ impl Workspace {
                     pane.config.set(config.options.clone());
                 }
             }
+            CoreEvent::ContextUsage(context) => {
+                for pane in self.showing(&context.conversation_id) {
+                    pane.context.set(Some(context.clone()));
+                }
+            }
             CoreEvent::ConversationChanged(conversation) => {
                 let before = self.conversations.with_untracked(|all| {
                     all.iter()
@@ -339,6 +349,11 @@ impl Workspace {
             CoreEvent::TaskDeleted(deleted) => self.task_deleted(&deleted.id),
             CoreEvent::TerminalOutput(output) => self.terminal_output(output),
             CoreEvent::TerminalExit(exit) => self.terminal_exit(exit),
+            CoreEvent::AccountsChanged(accounts) => {
+                self.accounts.accounts.set(accounts)
+            }
+            CoreEvent::LoginEnded(ended) => self.login_ended(ended),
+            CoreEvent::AccountQuota(quota) => self.quota_read(quota),
         }
     }
 }
@@ -350,6 +365,7 @@ impl ChatPane {
         self.conversation.set(Some(id.clone()));
         self.edit_log(|log| *log = ChatLog::default());
         self.notice.set(None);
+        self.context.set(None);
         self.draft.set(String::new());
         self.images.set(Vec::new());
         self.load_config(id.clone());
@@ -440,12 +456,7 @@ impl ChatPane {
         };
         self.workspace.conversations.with(|all| {
             all.iter().any(|conversation| {
-                conversation.id == id
-                    && matches!(
-                        conversation.status,
-                        ConversationStatus::Running
-                            | ConversationStatus::Waiting
-                    )
+                conversation.id == id && conversation.status.is_busy()
             })
         })
     }
@@ -629,8 +640,27 @@ impl ChatPane {
                 move || self.send_card(),
             ))
             .child(when(
-                move || self.picker.get().is_some(),
+                move || {
+                    self.picker.get().is_some_and(|open| {
+                        open != crate::accounts::ACCOUNT_PICKER
+                            && open != crate::handoff::HANDOFF_PICKER
+                    })
+                },
                 move || self.picker_list(),
+            ))
+            .child(when(
+                move || {
+                    self.picker.get().as_deref()
+                        == Some(crate::accounts::ACCOUNT_PICKER)
+                },
+                move || self.account_list(),
+            ))
+            .child(when(
+                move || {
+                    self.picker.get().as_deref()
+                        == Some(crate::handoff::HANDOFF_PICKER)
+                },
+                move || self.handoff_list(),
             ))
             .child(self.composer(pending))
     }
@@ -701,12 +731,39 @@ impl ChatPane {
                 .truncate()
                 .flex_1(),
             )
+            .child(self.context_meter())
+            .child(self.handoff_button())
             .child(when(split, move || {
                 ui::tool(Icon::Close, t!("关闭这一列"), 28.0, move || {
                     self.workspace.close_side(self.side)
                 })
             }))
             .child(self.workspace.inspector_toggle())
+    }
+
+    /// How full the context window is and, when the agent reports it,
+    /// what the session has cost (`docs/specs/M5-accounts.md` §3.7).
+    fn context_meter(self) -> impl IntoElement {
+        let shown = move || {
+            self.context.with(|context| {
+                let context = context.as_ref().filter(|c| c.size > 0)?;
+                // Rounded up, so a nearly empty window does not read 0%.
+                let percent = (context.used * 100).div_ceil(context.size);
+                let mut shown = t!("上下文 %{percent}%", percent = percent);
+                if let Some(cost) = &context.cost {
+                    let amount = match cost.currency.as_str() {
+                        "USD" => format!("${:.2}", cost.amount),
+                        currency => format!("{:.2} {}", cost.amount, currency),
+                    };
+                    shown = format!("{shown} · {amount}");
+                }
+                Some(shown)
+            })
+        };
+        text(move || shown().unwrap_or_default())
+            .text_size(px(SMALL))
+            .text_color(token("text-muted"))
+            .flex_shrink_0()
     }
 
     /// Whether its conversation is the one in front.
@@ -794,6 +851,7 @@ impl ChatPane {
                     .into_element()
             }
             "tool_call" => self.tool_row(content, shown).into_element(),
+            "usage_limit" => self.limit_row(content).into_element(),
             "plan" => self.plan_card(content).into_element(),
             "permission" => {
                 let waiting = move || {
@@ -829,6 +887,76 @@ impl ChatPane {
                 view().into_element()
             }
         }
+    }
+
+    /// A usage limit: when the quota is back, the account the core moved
+    /// to, and when it goes on by itself, with 取消 while that waits.
+    fn limit_row(
+        self,
+        content: impl Fn() -> Option<ChatContent> + Copy + 'static,
+    ) -> impl IntoElement {
+        let limit = move || match content() {
+            Some(ChatContent::UsageLimit(limit)) => Some(limit),
+            _ => None,
+        };
+        let now = self.workspace.now;
+        let waiting = move || {
+            limit()
+                .and_then(|limit| limit.continue_at)
+                .is_some_and(|at| at > now.get())
+        };
+        let shown = move || {
+            let Some(limit) = limit() else {
+                return String::new();
+            };
+            let now = now.get();
+            let back = match limit.resets_at {
+                Some(at) if at > now => {
+                    t!("额度已用完，%{wait}后恢复", wait = Wait(at - now))
+                }
+                _ => t!("额度已用完"),
+            };
+            let then = match (limit.switched_to, limit.continue_at) {
+                (Some(name), _) => {
+                    Some(t!("已切换到 %{name} 并继续", name = name))
+                }
+                (None, Some(at)) if at > now => {
+                    Some(t!("将于 %{wait}后自动继续", wait = Wait(at - now)))
+                }
+                _ => None,
+            };
+            match then {
+                Some(then) => format!("{back} · {then}"),
+                None => back.to_owned(),
+            }
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                text(shown)
+                    .text_size(px(SMALL))
+                    .text_color(token("text-muted")),
+            )
+            .child(when(waiting, move || {
+                ui::button(t!("取消"), None, Tone::Ghost, move || {
+                    self.cancel_resume();
+                })
+            }))
+    }
+
+    /// Stops the open conversation from going on by itself after a limit.
+    fn cancel_resume(self) {
+        let Some(conversation_id) = self.open_id_untracked() else {
+            return;
+        };
+        tracing::info!("cancelling the go-on of {}", conversation_id);
+        self.workspace.request(
+            CancelResume { conversation_id },
+            self.notice,
+            |_, _| {},
+        );
     }
 
     /// A thought (Antumi `.chat-thought`): a fold header over the text,
@@ -1267,6 +1395,7 @@ impl ChatPane {
                             .items_center()
                             .gap(px(2.0))
                             .child(self.setting_buttons())
+                            .child(self.account_button())
                             .child(view().flex_1())
                             .child(when(
                                 move || self.running(),

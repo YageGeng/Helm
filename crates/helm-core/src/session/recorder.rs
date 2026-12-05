@@ -6,14 +6,15 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, Plan, RequestPermissionRequest, SessionUpdate,
-    StopReason as AcpStopReason, ToolCall, ToolCallUpdate,
+    ContentBlock, Cost as AcpCost, Plan, PromptResponse,
+    RequestPermissionRequest, SessionUpdate, StopReason as AcpStopReason,
+    ToolCall, ToolCallUpdate, Usage as AcpUsage,
 };
 use helm_protocol::core::{ConversationConfig, CoreEvent, RpcError};
 use helm_protocol::model::{
-    ChatContent, ConfigOption, ConversationId, ConversationStatus,
-    PermissionChoice, PermissionItem, PermissionOutcome, PlanItem, StopReason,
-    ToolCallItem, TurnEnd,
+    ChatContent, ConfigOption, ContextUsage, ConversationId,
+    ConversationStatus, Cost, NewChatItem, PermissionChoice, PermissionItem,
+    PermissionOutcome, PlanItem, StopReason, ToolCallItem, TurnEnd, TurnUsage,
 };
 use helm_store::Store;
 use serde::Serialize;
@@ -67,6 +68,9 @@ struct Turn {
     started: Instant,
     /// The user asked to stop it.
     cancelled: bool,
+    /// The session's running cost when the turn began, to tell the turn's
+    /// own share.
+    cost_at_start: Option<f64>,
     open_text: Option<OpenText>,
     tool_calls: HashMap<String, (i64, ToolCallItem)>,
     plan_seq: Option<i64>,
@@ -83,6 +87,8 @@ struct State {
     config: SessionConfig,
     /// Messages waiting for the turn to end.
     queue: Queue,
+    /// How full the context window is, as the agent last said.
+    context: Option<ContextUsage>,
 }
 
 /// Records one conversation's session.
@@ -107,6 +113,17 @@ pub(super) trait Normalize {
     type Normalized;
     /// Converts, keeping ACP enums as their wire names.
     fn normalize(&self) -> Self::Normalized;
+}
+
+impl Normalize for AcpCost {
+    type Normalized = Cost;
+
+    fn normalize(&self) -> Cost {
+        Cost {
+            amount: self.amount,
+            currency: self.currency.clone(),
+        }
+    }
 }
 
 impl Normalize for ToolCall {
@@ -263,7 +280,18 @@ impl Recorder {
     /// Appends `content` to turn `turn_id` and tells clients; the item's
     /// seq, if stored.
     async fn append(&self, turn_id: &str, content: ChatContent) -> Option<i64> {
-        let new = content.into_new_item(Some(turn_id.to_owned()));
+        self.store_item(content.into_new_item(Some(turn_id.to_owned())))
+            .await
+    }
+
+    /// Appends `content` outside any turn (a usage limit) and tells
+    /// clients; the item's seq, if stored.
+    pub(crate) async fn note(&self, content: ChatContent) -> Option<i64> {
+        self.store_item(content.into_new_item(None)).await
+    }
+
+    /// Stores `new` and tells clients; its seq, if stored.
+    async fn store_item(&self, new: NewChatItem) -> Option<i64> {
         match self
             .store
             .append_chat_item(&self.conversation_id, new)
@@ -392,10 +420,13 @@ impl Recorder {
                 "cannot record the message",
             ));
         }
+        let cost_at_start =
+            state.context.as_ref().and_then(ContextUsage::cost_amount);
         state.turn = Some(Turn {
             id: id.clone(),
             started: Instant::now(),
             cancelled: false,
+            cost_at_start,
             open_text: None,
             tool_calls: HashMap::new(),
             plan_seq: None,
@@ -425,6 +456,18 @@ impl Recorder {
             SessionUpdate::ConfigOptionUpdate(changed) => {
                 state.config.replace(&changed.config_options);
                 self.tell_config(&state.config);
+                return;
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                let context = ContextUsage::builder()
+                    .conversation_id(self.conversation_id.clone())
+                    .used(usage.used)
+                    .size(usage.size)
+                    .cost(usage.cost.as_ref().map(Normalize::normalize))
+                    .build();
+                let _ =
+                    self.events.send(CoreEvent::ContextUsage(context.clone()));
+                state.context = Some(context);
                 return;
             }
             SessionUpdate::CurrentModeUpdate(changed) => {
@@ -703,10 +746,13 @@ impl Recorder {
     /// Ends the turn with the agent's answer to `session/prompt`.
     pub(crate) async fn end_turn(
         &self,
-        result: Result<AcpStopReason, String>,
+        result: Result<PromptResponse, String>,
     ) -> Option<StopReason> {
         let mut state = self.state.lock().await;
         let mut turn = state.turn.take()?;
+        let model = state.config.model();
+        let cost_now =
+            state.context.as_ref().and_then(ContextUsage::cost_amount);
         // Its text is stored before the turn's end.
         self.flush_text(&mut turn).await;
         let pending: Vec<_> = state
@@ -718,7 +764,19 @@ impl Recorder {
         for request in pending {
             self.settle(request, None).await;
         }
-        let (stop_reason, error) = match result {
+        if let Ok(PromptResponse {
+            usage: Some(usage), ..
+        }) = &result
+        {
+            let cost_micros = cost_now.map(|now| {
+                // The session's cost is a running total: the turn's share
+                // is what it grew by.
+                let spent = now - turn.cost_at_start.unwrap_or_default();
+                (spent * 1_000_000.0).round() as i64
+            });
+            self.record_usage(usage, model, cost_micros).await;
+        }
+        let (stop_reason, error) = match result.map(|done| done.stop_reason) {
             // A stopped agent fails the prompt of a turn the user cancelled.
             _ if turn.cancelled => (StopReason::Cancelled, None),
             Ok(AcpStopReason::MaxTokens) => (StopReason::MaxTokens, None),
@@ -758,6 +816,42 @@ impl Recorder {
         Some(stop_reason)
     }
 
+    /// Stores one turn's token use; a failed write only loses statistics,
+    /// so it is logged and the turn goes on.
+    async fn record_usage(
+        &self,
+        usage: &AcpUsage,
+        model: Option<String>,
+        cost_micros: Option<i64>,
+    ) {
+        let count = |tokens: u64| i64::try_from(tokens).unwrap_or(i64::MAX);
+        let cached = usage.cached_read_tokens.unwrap_or_default()
+            + usage.cached_write_tokens.unwrap_or_default();
+        let row = TurnUsage::builder()
+            .conversation_id(self.conversation_id.clone())
+            .model(model)
+            .input_tokens(count(usage.input_tokens + cached))
+            .output_tokens(count(usage.output_tokens))
+            .cached_tokens(count(cached))
+            .cost_micros(cost_micros)
+            .at(helm_store::now_ms())
+            .build();
+        if let Err(error) = self.store.record_usage(&row).await {
+            tracing::warn!(
+                "usage of a turn of {} not recorded: {}",
+                self.conversation_id,
+                error
+            );
+        }
+    }
+
+    /// Tells clients how full the context window is, if the agent said.
+    pub(crate) async fn tell_context(&self) {
+        if let Some(context) = self.state.lock().await.context.clone() {
+            let _ = self.events.send(CoreEvent::ContextUsage(context));
+        }
+    }
+
     /// The session is gone: ends a running turn with `error`.
     pub(crate) async fn fail(&self, error: String) {
         if self.is_busy().await {
@@ -771,9 +865,10 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use agent_client_protocol::v1::schema::{
-        ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind,
-        RequestPermissionRequest, SessionUpdate, StopReason as AcpStopReason,
-        TextContent, ToolCallUpdate, ToolCallUpdateFields,
+        ContentBlock, ContentChunk, Cost, PermissionOption,
+        PermissionOptionKind, PromptResponse, RequestPermissionRequest,
+        SessionUpdate, StopReason as AcpStopReason, TextContent,
+        ToolCallUpdate, ToolCallUpdateFields, Usage, UsageUpdate,
     };
     use helm_protocol::core::{CoreEvent, RpcError};
     use helm_protocol::model::{
@@ -849,7 +944,9 @@ mod tests {
         recorder.update(chunk("lo")).await;
         assert_eq!(items_told(&mut told), 2, "the message and first chunk");
 
-        recorder.end_turn(Ok(AcpStopReason::EndTurn)).await;
+        recorder
+            .end_turn(Ok(PromptResponse::new(AcpStopReason::EndTurn)))
+            .await;
         let items = store
             .chat_items_after(&recorder.conversation_id, 0, 10)
             .await
@@ -864,6 +961,49 @@ mod tests {
         assert_eq!(text, Some("Hello"));
         assert_eq!(items_told(&mut told), 2, "the whole text, then the end");
         assert_eq!(status(&recorder, &store).await, ConversationStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn usage_is_told_and_each_turn_recorded() {
+        let (recorder, store, mut told) = recorder("usage").await;
+        let spent = |amount| {
+            SessionUpdate::UsageUpdate(
+                UsageUpdate::new(1_000, 200_000).cost(Cost::new(amount, "USD")),
+            )
+        };
+        recorder.update(spent(0.25)).await;
+        recorder
+            .begin_turn("hi".into(), Vec::new())
+            .await
+            .expect("turn");
+        recorder.update(spent(0.75)).await;
+        let usage = Usage::new(1_510, 1_000, 10).cached_read_tokens(500);
+        recorder
+            .end_turn(Ok(
+                PromptResponse::new(AcpStopReason::EndTurn).usage(usage)
+            ))
+            .await;
+
+        let mut contexts = Vec::new();
+        while let Ok(event) = told.try_recv() {
+            if let CoreEvent::ContextUsage(context) = event {
+                contexts.push(context);
+            }
+        }
+        assert_eq!(contexts.len(), 2, "each usage update is told");
+        assert!(contexts.iter().all(|context| context.size == 200_000));
+
+        let rows = store
+            .usage_of(&recorder.conversation_id)
+            .await
+            .expect("usage");
+        let [row] = rows.as_slice() else {
+            panic!("one row per turn, got {rows:?}");
+        };
+        assert_eq!(row.input_tokens, 1_500, "cached input counts as input");
+        assert_eq!(row.output_tokens, 10);
+        assert_eq!(row.cached_tokens, 500);
+        assert_eq!(row.cost_micros, Some(500_000), "the turn's share only");
     }
 
     #[tokio::test]

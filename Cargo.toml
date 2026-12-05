@@ -63,6 +63,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["codec"] }
 
+# HTTP
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
 # Processes and terminals
 portable-pty = "0.9"
 rustix = { version = "1", features = ["process"] }
@@ -81,7 +84,7 @@ ghostty-vt = { version = "0.9", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["json", "macros", "migrate", "runtime-tokio", "sqlite"] }
 
 # Agent protocol
-agent-client-protocol = "5.6"
+agent-client-protocol = { version = "5.6", features = ["unstable_auth_status", "unstable_end_turn_token_usage", "unstable_session_cursors", "unstable_session_fork"] }
 
 # Cryptography
 blake2 = "0.11"

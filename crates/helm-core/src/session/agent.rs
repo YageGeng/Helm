@@ -16,17 +16,20 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeRequest, TextContent,
 };
 use agent_client_protocol::{Agent, Client};
-use helm_agents::{DaemonLines, find_adapter};
-use helm_protocol::core::{Ack, Delivery, RpcError, TurnStarted};
+use helm_agents::{AgentAdapter, DaemonLines, UsageLimit, find_adapter};
+use helm_protocol::core::{Ack, CoreEvent, Delivery, RpcError, TurnStarted};
 use helm_protocol::daemon::{Io, List, ProcessId, Spawn};
 use helm_protocol::model::{
-    ConfigOption, Conversation, ConversationId, StopReason,
+    AccountId, ChatContent, ConfigOption, Conversation, ConversationId,
+    StopReason, UsageLimitItem,
 };
+use helm_store::now_ms;
 use tokio::sync::{mpsc, oneshot};
 
 use super::attachment::Attachment;
 use super::config::{ConfigRoute, SessionConfig};
 use super::daemon::DaemonLink;
+use super::limits::{AccountPick, LimitHit};
 use super::queue::{Outgoing, Queue};
 use super::recorder::{Recorder, TEXT_FLUSH};
 use super::{SessionCommand, Sessions};
@@ -38,15 +41,36 @@ struct AgentProcess {
     exited: oneshot::Receiver<helm_protocol::daemon::ExitStatus>,
 }
 
+/// How long a stopped agent may take to exit before the next one starts.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How a turn ended, for what follows it.
+struct TurnOutcome {
+    /// It ended normally; the queue drains on it.
+    normally: bool,
+    /// The account's quota stopped it.
+    limit: Option<UsageLimit>,
+}
+
+/// Why serving a session stopped without an error.
+enum Ended {
+    /// The commands closed: the core is stopping or the session was
+    /// dropped.
+    Stopped,
+    /// The conversation moved to another account: start again as it.
+    Switched,
+}
+
 /// What commands act on once the ACP session is open.
 struct Live {
     connection: ConnectionTo<Agent>,
     session_id: SessionId,
-    /// Each turn's end, `true` when it ended normally; the queue drains
-    /// on it.
-    ended: mpsc::UnboundedSender<bool>,
+    /// Each turn's end.
+    ended: mpsc::UnboundedSender<TurnOutcome>,
     /// The agent takes images in prompts.
     takes_images: bool,
+    /// The agent's adapter, which reads its usage-limit errors.
+    adapter: &'static dyn AgentAdapter,
 }
 
 /// One conversation's running session.
@@ -77,15 +101,29 @@ impl AgentSession {
         mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     ) {
         tracing::info!("session of {} starting", self.conversation_id);
-        let error = match self.serve(&mut commands).await {
-            // The core is stopping; the next one picks the agent up.
-            Ok(()) => {
-                // Keep the text a running turn streamed so far.
-                self.recorder.flush().await;
-                tracing::info!("session of {} stopped", self.conversation_id);
-                return;
+        let error = loop {
+            match self.serve(&mut commands).await {
+                // The core is stopping; the next one picks the agent up.
+                Ok(Ended::Stopped) => {
+                    // Keep the text a running turn streamed so far.
+                    self.recorder.flush().await;
+                    tracing::info!(
+                        "session of {} stopped",
+                        self.conversation_id
+                    );
+                    return;
+                }
+                // Start again as the new account and go on at once.
+                Ok(Ended::Switched) => {
+                    tracing::info!(
+                        "session of {} restarts as another account",
+                        self.conversation_id
+                    );
+                    // Answered by this loop once the agent is up again.
+                    self.sessions.go_on_aside(self.conversation_id.clone());
+                }
+                Err(error) => break error,
             }
-            Err(error) => error,
         };
         tracing::warn!("session of {} ended: {}", self.conversation_id, error);
         self.recorder.fail(error.clone()).await;
@@ -102,7 +140,7 @@ impl AgentSession {
     async fn serve(
         &self,
         commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
-    ) -> Result<(), String> {
+    ) -> Result<Ended, String> {
         let conversation = self
             .sessions
             .store
@@ -193,6 +231,41 @@ impl AgentSession {
         Ok(project.path)
     }
 
+    /// The prepared directory of the account the conversation runs as;
+    /// `None` for the user's own login. Fails rather than fall back to the
+    /// user's login when the chosen account cannot be used.
+    async fn account_home(
+        &self,
+        adapter: &dyn helm_agents::AgentAdapter,
+        conversation: &Conversation,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(id) = conversation.account_id.clone().map(AccountId) else {
+            return Ok(None);
+        };
+        let account = self
+            .sessions
+            .store
+            .account(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                tracing::warn!("account {} of {} is gone", id, conversation.id);
+                format!("account {id} is gone")
+            })?;
+        crate::accounts::Accounts::prepare_home(adapter, &account).map_err(
+            |error| {
+                tracing::warn!("preparing account {} failed: {}", id, error);
+                format!("cannot prepare account {id}: {error}")
+            },
+        )?;
+        // The account idle longest is picked first when moving (§3.5).
+        if let Err(error) = self.sessions.store.set_account_used(&id).await {
+            tracing::warn!("recording the use of {} failed: {}", id, error);
+        }
+        tracing::info!("{} runs as account {}", conversation.id, id);
+        Ok(Some(account.home_dir))
+    }
+
     /// Reattaches to the conversation's agent if it still runs in the
     /// daemon, else starts one.
     async fn process(
@@ -231,7 +304,8 @@ impl AgentSession {
             find_adapter(&conversation.agent_id).ok_or_else(|| {
                 format!("unknown agent {}", conversation.agent_id)
             })?;
-        let mut launch = adapter.launch(cwd, None);
+        let home = self.account_home(adapter, conversation).await?;
+        let mut launch = adapter.launch(cwd, home.as_deref());
         launch.owner = Some(owner);
         let spawned = client
             .call(Spawn {
@@ -257,8 +331,8 @@ impl AgentSession {
         })
     }
 
-    /// Opens the ACP session, then serves commands until they stop or the
-    /// agent exits.
+    /// Opens the ACP session, then serves commands until they stop, the
+    /// agent exits or the conversation moves to another account.
     async fn drive(
         &self,
         connection: ConnectionTo<Agent>,
@@ -266,7 +340,11 @@ impl AgentSession {
         cwd: PathBuf,
         commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
         mut exited: oneshot::Receiver<helm_protocol::daemon::ExitStatus>,
-    ) -> Result<(), String> {
+    ) -> Result<Ended, String> {
+        let adapter =
+            find_adapter(&conversation.agent_id).ok_or_else(|| {
+                format!("unknown agent {}", conversation.agent_id)
+            })?;
         let (session_id, takes_images) =
             self.open(&connection, conversation, cwd).await?;
         let (ended, mut turn_ends) = mpsc::unbounded_channel();
@@ -275,6 +353,7 @@ impl AgentSession {
             session_id,
             ended,
             takes_images,
+            adapter,
         };
         // Streamed text is stored and told in batches; this sends the
         // last batch when no chunk follows it.
@@ -285,9 +364,22 @@ impl AgentSession {
                 _ = flush.tick() => self.recorder.flush().await,
                 command = commands.recv() => match command {
                     Some(command) => self.handle(&live, command).await,
-                    None => return Ok(()),
+                    None => return Ok(Ended::Stopped),
                 },
-                Some(normally) = turn_ends.recv() => self.drain(&live, normally).await,
+                Some(outcome) = turn_ends.recv() => match outcome.limit {
+                    Some(limit) => {
+                        if self.hit_limit(limit).await {
+                            self.stop_agent(&mut exited).await;
+                            return Ok(Ended::Switched);
+                        }
+                    }
+                    None => {
+                        if outcome.normally {
+                            self.sessions.resumes.settle(&self.conversation_id);
+                        }
+                        self.drain(&live, outcome.normally).await;
+                    }
+                },
                 _ = &mut exited => return Err("the agent process exited".to_owned()),
             }
         }
@@ -537,28 +629,168 @@ impl AgentSession {
         let sender = live.connection.clone();
         let recorder = Arc::clone(&self.recorder);
         let ended = live.ended.clone();
+        let adapter = live.adapter;
         // The prompt answers when the turn ends; meanwhile the session
         // serves cancels and permission answers.
         let spawned = live.connection.spawn(async move {
             let result = sender.send_request(prompt).block_task().await;
+            let limit = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.data.as_ref())
+                .and_then(|data| adapter.usage_limit(data));
             let stop = recorder
-                .end_turn(
-                    result
-                        .map(|done| done.stop_reason)
-                        .map_err(|error| error.to_string()),
-                )
+                .end_turn(result.map_err(|error| error.to_string()))
                 .await;
-            let _ = ended.send(stop == Some(StopReason::EndTurn));
+            let _ = ended.send(TurnOutcome {
+                normally: stop == Some(StopReason::EndTurn),
+                // A turn the user stopped is theirs, whatever the error.
+                limit: limit.filter(|_| stop != Some(StopReason::Cancelled)),
+            });
             Ok(())
         });
         if let Err(error) = spawned {
             let stop = self.recorder.end_turn(Err(error.to_string())).await;
-            let _ = live.ended.send(stop == Some(StopReason::EndTurn));
+            let _ = live.ended.send(TurnOutcome {
+                normally: stop == Some(StopReason::EndTurn),
+                limit: None,
+            });
         }
         Ok(TurnStarted {
             turn_id,
             queued_id: None,
         })
+    }
+
+    /// After a turn the quota stopped (§3.5): marks the account used up,
+    /// then moves the conversation to another account or waits for the
+    /// reset, and records which in a limit item. Whether it moved, so the
+    /// agent must start again as the new account.
+    async fn hit_limit(&self, limit: UsageLimit) -> bool {
+        let id = &self.conversation_id;
+        let store = &self.sessions.store;
+        let conversation = match store.conversation(id).await {
+            Ok(Some(conversation)) => conversation,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(
+                    "reading {} after its limit failed: {}",
+                    id,
+                    error
+                );
+                return false;
+            }
+        };
+        let accounts = store.list_accounts().await.unwrap_or_else(|error| {
+            tracing::warn!("listing accounts after a limit failed: {}", error);
+            Vec::new()
+        });
+        let quotas = self.sessions.quotas.list();
+        let pick = AccountPick {
+            accounts: &accounts,
+            quotas: &quotas,
+            now: now_ms(),
+        };
+        let current = conversation.account_id.clone().map(AccountId);
+        let hit = LimitHit {
+            resets_at: limit.resets_at.or_else(|| {
+                current
+                    .as_ref()
+                    .and_then(|account| pick.spent_until(account))
+            }),
+            streak: self.sessions.resumes.hit(id),
+            now: pick.now,
+        };
+        tracing::info!(
+            "{} hit the usage limit of account {:?} ({} in a row), back at {}",
+            id,
+            current,
+            hit.streak,
+            hit.back_at()
+        );
+        if let Some(account) = &current {
+            match store.set_account_limited(account, hit.back_at()).await {
+                // The settings page shows it limited.
+                Ok(()) => self.sessions.notify_accounts().await,
+                Err(error) => {
+                    tracing::warn!(
+                        "marking {} limited failed: {}",
+                        account,
+                        error
+                    );
+                }
+            }
+        }
+        // A conversation whose account the user chose waits for it.
+        let next = (hit.goes_on() && !conversation.account_pinned)
+            .then(|| pick.pick(&conversation.agent_id, current.as_ref()))
+            .flatten();
+        let moved = match next {
+            Some(next) => self.move_to(next).await,
+            None => false,
+        };
+        let item = UsageLimitItem {
+            resets_at: hit.resets_at,
+            switched_to: next.filter(|_| moved).map(|next| next.label.clone()),
+            continue_at: if moved { None } else { hit.continue_at() },
+        };
+        let seq = self
+            .recorder
+            .note(ChatContent::UsageLimit(item.clone()))
+            .await;
+        if let (false, Some(seq), Some(at)) = (moved, seq, item.continue_at) {
+            self.sessions.wait_to_resume(id.clone(), seq, item, at);
+        }
+        moved
+    }
+
+    /// Sets the conversation to run as `account` from its next start, as
+    /// the core's choice, and tells clients; whether it took.
+    async fn move_to(&self, account: &helm_protocol::model::Account) -> bool {
+        let id = &self.conversation_id;
+        let store = &self.sessions.store;
+        tracing::info!("{} moves to account {}", id, account.id);
+        if let Err(error) = store
+            .set_conversation_account(id, Some(&account.id), false)
+            .await
+        {
+            tracing::warn!("moving {} to {} failed: {}", id, account.id, error);
+            return false;
+        }
+        match store.conversation(id).await {
+            Ok(Some(changed)) => {
+                let _ = self
+                    .sessions
+                    .events
+                    .send(CoreEvent::ConversationChanged(changed));
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!("reading {} failed: {}", id, error),
+        }
+        true
+    }
+
+    /// Stops the agent process and waits a moment for it to exit, so the
+    /// next start does not reattach to it.
+    async fn stop_agent(
+        &self,
+        exited: &mut oneshot::Receiver<helm_protocol::daemon::ExitStatus>,
+    ) {
+        match self.sessions.daemon().await {
+            Ok(daemon) => {
+                Sessions::kill_agent(daemon, &self.conversation_id).await
+            }
+            Err(error) => {
+                tracing::warn!("stopping the agent failed: {}", error.message);
+            }
+        }
+        if tokio::time::timeout(EXIT_WAIT, exited).await.is_err() {
+            tracing::warn!(
+                "the agent of {} did not exit within {} s",
+                self.conversation_id,
+                EXIT_WAIT.as_secs()
+            );
+        }
     }
 
     /// After a turn ends: sends the next queued message, if it may go.
@@ -715,6 +947,9 @@ impl AgentSession {
             }
             SessionCommand::Config { reply } => {
                 let _ = reply.send(Ok(self.recorder.config_options().await));
+                // A client reading the config has just opened the
+                // conversation: it wants the context usage too.
+                self.recorder.tell_context().await;
             }
             SessionCommand::SetConfig {
                 config_id,

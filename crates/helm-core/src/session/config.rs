@@ -79,6 +79,17 @@ impl SessionConfig {
         }
     }
 
+    /// The model the session runs on, if the agent offers one as a setting.
+    pub(super) fn model(&self) -> Option<String> {
+        self.options
+            .iter()
+            .find(|option| {
+                option.category.as_deref() == Some("model")
+                    || option.id == "model"
+            })
+            .map(|option| option.current.clone())
+    }
+
     /// Every setting, as clients see them.
     pub(super) fn options(&self) -> Vec<ConfigOption> {
         self.options.clone()

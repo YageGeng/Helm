@@ -42,6 +42,8 @@ string_id! {
     ConversationId,
     /// Identifier of a task.
     TaskId,
+    /// Identifier of an agent account.
+    AccountId,
 }
 
 /// A project: a folder conversations and tasks work in.
@@ -116,6 +118,11 @@ pub enum ConversationStatus {
 }
 
 impl ConversationStatus {
+    /// Whether a turn is in progress: running or waiting for the user.
+    pub fn is_busy(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
+
     /// Its name in the conversation list.
     pub fn label(self) -> &'static str {
         match self {
@@ -140,9 +147,16 @@ pub struct Conversation {
     pub project_id: Option<ProjectId>,
     /// Agent adapter id (`codex-acp`).
     pub agent_id: String,
-    /// Account it runs as; `None` is the agent's default login.
+    /// Account it runs as (an [`AccountId`]'s text); `None` is the agent's
+    /// default login. Kept a plain string: the field predates accounts.
     #[builder(default)]
+    #[serde(default)]
     pub account_id: Option<String>,
+    /// The user chose `account_id`; otherwise the core may move it to
+    /// another account when the quota runs out.
+    #[builder(default)]
+    #[serde(default)]
+    pub account_pinned: bool,
     /// Agent profile it was started from.
     #[builder(default)]
     pub profile_id: Option<String>,
@@ -263,6 +277,8 @@ pub enum ChatContent {
     Permission(PermissionItem),
     /// The turn is over.
     TurnEnd(TurnEnd),
+    /// The account's quota ran out (`docs/specs/M5-accounts.md` §3.5).
+    UsageLimit(UsageLimitItem),
 }
 
 impl ChatContent {
@@ -394,6 +410,21 @@ pub struct TurnEnd {
     /// From the user's message to the end.
     #[serde(default)]
     pub duration_ms: u64,
+}
+
+/// A turn the account's quota stopped, and what the core does about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimitItem {
+    /// When the quota comes back, in Unix milliseconds, if known.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
+    /// The name of the account the conversation moved to, if it did.
+    #[serde(default)]
+    pub switched_to: Option<String>,
+    /// When the core goes on by itself, in Unix milliseconds; `None` once
+    /// cancelled or when it will not.
+    #[serde(default)]
+    pub continue_at: Option<i64>,
 }
 
 /// Why a turn ended (see `docs/specs/M2-session.md` §2.3).
@@ -532,4 +563,124 @@ pub struct NewTask {
     #[builder(default)]
     #[serde(default)]
     pub depends_on: Vec<TaskId>,
+}
+
+/// What an agent charged, as it reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cost {
+    /// The amount, in `currency`.
+    pub amount: f64,
+    /// An ISO 4217 code such as `USD`.
+    pub currency: String,
+}
+
+/// How much of its context window a conversation's session fills, as the
+/// agent last said (`docs/specs/M5-accounts.md` §3.7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TypedBuilder)]
+pub struct ContextUsage {
+    pub conversation_id: ConversationId,
+    /// Tokens in the context now.
+    pub used: u64,
+    /// The context window's size in tokens.
+    pub size: u64,
+    /// The session's running cost, when the agent reports one (Claude
+    /// does, Codex does not).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+}
+
+impl ContextUsage {
+    /// The running cost's amount, if the agent reports one.
+    pub fn cost_amount(&self) -> Option<f64> {
+        self.cost.as_ref().map(|cost| cost.amount)
+    }
+}
+
+/// One turn's token use, one row of the `usage` table (§3.1). Counts are
+/// `i64` as SQLite stores them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TypedBuilder)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct TurnUsage {
+    pub conversation_id: ConversationId,
+    /// The account the turn ran on, `None` for the user's own login. Read
+    /// back from the table; a recorded turn takes its conversation's.
+    #[builder(default)]
+    #[serde(default)]
+    pub account_id: Option<AccountId>,
+    /// The model the turn ran on, when the agent names one.
+    #[builder(default)]
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Input tokens, cached ones included.
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// Input tokens read from or written to the agent's cache.
+    pub cached_tokens: i64,
+    /// The turn's cost in millionths of `Cost::currency`, when known.
+    #[builder(default)]
+    #[serde(default)]
+    pub cost_micros: Option<i64>,
+    /// Unix milliseconds.
+    pub at: i64,
+}
+
+/// One sign-in of an agent, kept in its own configuration directory
+/// (`docs/specs/M5-accounts.md` §3.1). The user's own login is not a row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TypedBuilder)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct Account {
+    pub id: AccountId,
+    /// Agent adapter id (`codex-acp`).
+    #[builder(setter(into))]
+    pub agent_id: String,
+    /// Name the user gave it.
+    #[builder(setter(into))]
+    pub label: String,
+    /// Who is signed in; `None` until a login succeeds.
+    #[builder(default)]
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Its configuration directory, `<helm home>/accounts/<agent>/<id>`.
+    #[cfg_attr(feature = "sqlx", sqlx(try_from = "String"))]
+    pub home_dir: PathBuf,
+    /// Unix milliseconds until which its quota is used up.
+    #[builder(default)]
+    #[serde(default)]
+    pub limited_until: Option<i64>,
+    /// When a session last ran on it, in Unix milliseconds.
+    #[builder(default)]
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// One quota window of an account, as its agent's usage endpoint reports
+/// it (`docs/specs/M5-accounts.md` §3.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// Which window: `five_hour`, `seven_day`, `seven_day_opus`, ….
+    pub kind: String,
+    /// How much of it is used, 0–100.
+    pub used_percent: f64,
+    /// When it resets, in Unix milliseconds, when known.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
+}
+
+/// The last quota reading of one Helm-managed account; kept in memory by
+/// the core only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TypedBuilder)]
+pub struct AccountQuota {
+    pub account_id: AccountId,
+    /// Its windows; empty when the reading failed.
+    #[builder(default)]
+    #[serde(default)]
+    pub windows: Vec<QuotaWindow>,
+    /// When it was read, in Unix milliseconds.
+    pub checked_at: i64,
+    /// Why the reading failed, without any credential.
+    #[builder(default)]
+    #[serde(default)]
+    pub error: Option<String>,
 }

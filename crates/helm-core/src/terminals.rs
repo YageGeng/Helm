@@ -11,7 +11,7 @@ use helm_protocol::core::{
 use helm_protocol::daemon::{
     Io, Kill, Launch, ProcessId, Resize, Spawn, Write,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::session::Sessions;
 
@@ -71,16 +71,31 @@ impl Terminals {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalOpened, RpcError> {
-        let daemon = self.sessions.daemon().await?;
-        let client = daemon.client();
         let shell =
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-        let launch = Launch::builder()
-            .command(shell.clone())
-            .cwd(cwd)
-            .env([("TERM".to_owned(), "xterm-256color".to_owned())].into())
-            .owner("terminal")
-            .build();
+        let launch = Launch::builder().command(shell).cwd(cwd).build();
+        let (opened, _exit) = self.run(launch, cols, rows).await?;
+        Ok(opened)
+    }
+
+    /// Runs `launch` in a terminal clients can drive like a shell (an
+    /// account's login, `docs/specs/M5-accounts.md` §3.3); the receiver
+    /// gets its exit code, `None` when killed or the daemon was lost.
+    pub(crate) async fn run(
+        &self,
+        mut launch: Launch,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(TerminalOpened, oneshot::Receiver<Option<i32>>), RpcError>
+    {
+        let daemon = self.sessions.daemon().await?;
+        let client = daemon.client();
+        launch
+            .env
+            .insert("TERM".to_owned(), "xterm-256color".to_owned());
+        launch.owner = Some("terminal".to_owned());
+        let command = launch.command.clone();
+        let cwd = launch.cwd.clone();
         let spawned = client
             .call(Spawn {
                 launch,
@@ -90,24 +105,25 @@ impl Terminals {
                 },
             })
             .await
-            .map_err(|error| Self::failed("starting a shell", error))?;
+            .map_err(|error| Self::failed("starting a terminal", error))?;
         let id = spawned.process_id;
         // Read what it printed before the route existed.
         let (attached, mut output, mut exited) = daemon
             .attach(&id)
             .await
-            .map_err(|error| Self::failed("attaching a shell", error))?;
+            .map_err(|error| Self::failed("attaching a terminal", error))?;
         Self::lock(&self.open).insert(id.clone());
         tracing::info!(
             "opened terminal {} running {} in {}",
             id,
-            shell,
+            command,
             cwd.display()
         );
 
         let events = self.events.clone();
         let open = Arc::clone(&self.open);
         let terminal_id = id.0.clone();
+        let (exit, exit_code) = oneshot::channel();
         if !attached.buffer.is_empty() {
             let _ = events.send(CoreEvent::TerminalOutput(TerminalOutput {
                 terminal_id: terminal_id.clone(),
@@ -133,15 +149,21 @@ impl Terminals {
             tracing::info!("terminal {} ended: {:?}", terminal_id, status);
             // The daemon link releases the exited process.
             Self::lock(&open).remove(&ProcessId(terminal_id.clone()));
+            let code = status.and_then(|status| status.code);
             let _ = events.send(CoreEvent::TerminalExit(TerminalExit {
                 terminal_id,
-                code: status.and_then(|status| status.code),
+                code,
             }));
+            // Nobody waits for a plain shell's exit.
+            let _ = exit.send(code);
         });
-        Ok(TerminalOpened {
-            terminal_id: id.0,
-            cwd: cwd.to_string_lossy().into_owned(),
-        })
+        Ok((
+            TerminalOpened {
+                terminal_id: id.0,
+                cwd: cwd.to_string_lossy().into_owned(),
+            },
+            exit_code,
+        ))
     }
 
     /// `terminal.write`: keys or pasted text.

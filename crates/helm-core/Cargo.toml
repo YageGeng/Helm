@@ -19,6 +19,9 @@ futures = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-tungstenite = { workspace = true, default-features = false, features = ["handshake"] }
 
+# HTTP
+reqwest = { workspace = true }
+
 # Processes and terminals
 rustix = { workspace = true }
 

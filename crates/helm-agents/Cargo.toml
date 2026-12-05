@@ -19,6 +19,10 @@ tokio = { workspace = true, features = ["sync"] }
 # Agent protocol
 agent-client-protocol = { workspace = true, features = ["process"] }
 
+# Serialization
+base64 = { workspace = true }
+serde_json = { workspace = true }
+
 # Errors and logging
 tracing = { workspace = true }
 
@@ -27,7 +31,6 @@ helm-daemon = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Errors and logging
 anyhow = { workspace = true }

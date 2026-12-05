@@ -56,8 +56,19 @@ impl HelmPaths {
         self.home.join("worktrees")
     }
 
+    /// Where accounts' configuration directories go, one folder per
+    /// agent (`docs/specs/M5-accounts.md` §3.1).
+    pub fn accounts_dir(&self) -> PathBuf {
+        self.home.join("accounts")
+    }
+
     /// Where images sent with messages are kept.
     pub fn attachments(&self) -> PathBuf {
         self.home.join("attachments")
+    }
+
+    /// Where handoff files go (`docs/specs/M5-accounts.md` §3.6).
+    pub fn handoffs(&self) -> PathBuf {
+        self.home.join("handoffs")
     }
 }

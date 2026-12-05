@@ -13,6 +13,16 @@ pub(super) struct Outgoing {
     pub(super) images: Vec<ImageInput>,
 }
 
+impl Outgoing {
+    /// The message going on after a usage limit.
+    pub(super) fn continuing() -> Self {
+        Self {
+            text: super::limits::CONTINUE_TEXT.to_owned(),
+            images: Vec::new(),
+        }
+    }
+}
+
 /// One queued message.
 #[derive(Debug)]
 struct Entry {
