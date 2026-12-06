@@ -171,7 +171,7 @@ impl Accounts {
             RpcError::new(RpcError::INVALID_PARAMS, "no login command")
         })?;
         let (cols, rows) = LOGIN_TERMINAL;
-        let (opened, exit) = terminals.run(launch, cols, rows).await?;
+        let (opened, exit) = terminals.run(launch, cols, rows, None).await?;
         tracing::info!(
             "login of account {} runs in terminal {}",
             account.id,
@@ -314,10 +314,7 @@ impl Accounts {
         set: SetConversationAccount,
     ) -> Result<Conversation, RpcError> {
         let id = &set.conversation_id;
-        let conversation =
-            self.store.conversation(id).await?.ok_or_else(|| {
-                RpcError::new(RpcError::NOT_FOUND, format!("conversation {id}"))
-            })?;
+        let conversation = self.store.existing_conversation(id).await?;
         if let Some(account_id) = &set.account_id {
             let account = self.existing(account_id).await?;
             if account.agent_id != conversation.agent_id {
@@ -347,9 +344,7 @@ impl Accounts {
             )
             .await?;
         self.sessions.stop(id).await;
-        let changed = self.store.conversation(id).await?.ok_or_else(|| {
-            RpcError::new(RpcError::NOT_FOUND, format!("conversation {id}"))
-        })?;
+        let changed = self.store.existing_conversation(id).await?;
         let _ = self
             .events
             .send(CoreEvent::ConversationChanged(changed.clone()));

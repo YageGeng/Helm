@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
+use crate::profile::ProfileId;
+
 string_id! {
     /// Identifier of a project.
     ProjectId,
@@ -127,7 +129,7 @@ pub struct Conversation {
     pub account_pinned: bool,
     /// Agent profile it was started from.
     #[builder(default)]
-    pub profile_id: Option<String>,
+    pub profile_id: Option<ProfileId>,
     /// Conversation that delegated this one.
     #[builder(default)]
     pub parent_id: Option<ConversationId>,
@@ -183,6 +185,11 @@ pub struct NewConversation {
     #[builder(default = serde_json::json!({}))]
     #[serde(default = "empty_object")]
     pub options: serde_json::Value,
+    /// Start it as this profile: the core takes the agent and settings
+    /// from it.
+    #[builder(default, setter(strip_option))]
+    #[serde(default)]
+    pub profile_id: Option<ProfileId>,
 }
 
 /// `{}`, the default of JSON object fields.

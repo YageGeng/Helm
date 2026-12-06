@@ -31,12 +31,19 @@ macro_rules! string_id {
 pub mod core;
 pub mod daemon;
 pub mod model;
+pub mod profile;
 pub mod schedule;
+pub mod todo;
 
 use std::path::{Path, PathBuf};
 
 /// Environment variable that moves Helm's home away from `~/.helm`.
 pub const HOME_ENV: &str = "HELM_HOME";
+
+/// Environment variable carrying a helm-mcp process's token: the
+/// conversation it serves, signed by the core (`docs/specs/M5-agents.md`
+/// §2.1).
+pub const MCP_TOKEN_ENV: &str = "HELM_MCP_TOKEN";
 
 /// Where Helm keeps its sockets, endpoint files and data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +100,11 @@ impl HelmPaths {
     /// Where images sent with messages are kept.
     pub fn attachments(&self) -> PathBuf {
         self.home.join("attachments")
+    }
+
+    /// The key that signs helm-mcp tokens (mode 0600).
+    pub fn mcp_key(&self) -> PathBuf {
+        self.home.join("mcp.key")
     }
 
     /// Where handoff files go (`docs/specs/M5-accounts.md` §3.6).

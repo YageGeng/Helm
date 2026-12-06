@@ -231,7 +231,7 @@ impl DaemonLink {
 
     /// This executable when it is `helm`, else `helm` next to it, else
     /// `helm` on `PATH`.
-    fn helm_binary() -> PathBuf {
+    pub(crate) fn helm_binary() -> PathBuf {
         let exe = std::env::current_exe().ok();
         let sibling = exe
             .as_ref()

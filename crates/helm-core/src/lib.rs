@@ -5,11 +5,14 @@
 mod accounts;
 mod files;
 mod git;
+mod mcp;
+mod profiles;
 mod quotas;
 mod scheduler;
 mod session;
 mod tasks;
 mod terminals;
+mod todos;
 
 use std::future::Future;
 use std::io::{ErrorKind, Write as _};
@@ -36,10 +39,17 @@ use helm_protocol::core::{
     WriteTerminal,
 };
 use helm_protocol::core::{
+    AddTodos, ArchiveProfile, CheckTodo, ClientKind, ListProfiles, ListTodos,
+    McpCheckTodo, McpListTodos, McpTools, McpToolsets, ReadCommand, RemoveTodo,
+    RunCommand, SaveProfile, StopCommand,
+};
+use helm_protocol::core::{
     DeleteSchedule, ListScheduleRuns, ListSchedules, MarkScheduleSeen,
     NewSchedule, RunSchedule, UpdateSchedule,
 };
-use helm_protocol::model::{NewConversation, NewProject, NewTask};
+use helm_protocol::model::{
+    Conversation, ConversationId, NewConversation, NewProject, NewTask,
+};
 use helm_store::Store;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
@@ -78,6 +88,8 @@ pub struct CoreServer {
     endpoint_file: PathBuf,
     token: String,
     version: String,
+    /// Signs the tokens of conversations' helm-mcp processes.
+    mcp: mcp::McpKey,
     /// Held locked while the core lives, so only one core serves.
     _lock: std::fs::File,
 }
@@ -151,14 +163,28 @@ impl CoreServer {
             port,
             endpoint_file.display()
         );
+        // Found like the daemon's; tests name it with `mcp_command`.
+        let mcp = mcp::McpKey::load(
+            paths,
+            session::daemon::DaemonLink::helm_binary(),
+        )?;
         Ok(Self {
             paths: paths.clone(),
             listener,
             endpoint_file,
             token,
             version: version.into(),
+            mcp,
             _lock: lock,
         })
+    }
+
+    /// Starts agents' helm-mcp as `command mcp` instead of this
+    /// executable's `mcp` subcommand.
+    #[must_use]
+    pub fn mcp_command(mut self, command: impl Into<PathBuf>) -> Self {
+        self.mcp = self.mcp.with_command(command.into());
+        self
     }
 
     /// The port of the core named in `endpoint_file`, if that process is
@@ -189,6 +215,7 @@ impl CoreServer {
     /// `core.json`. Agent sessions start on their first message.
     pub async fn run(self, store: Store, shutdown: impl Future<Output = ()>) {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
+        let mcp = Arc::new(self.mcp);
         let quotas = Arc::new(quotas::Quotas::new(
             self.paths.clone(),
             store.clone(),
@@ -199,6 +226,7 @@ impl CoreServer {
             store.clone(),
             events.clone(),
             Arc::clone(&quotas),
+            Arc::clone(&mcp),
         ));
         sessions.interrupt_stale().await;
         sessions.restore_resumes().await;
@@ -225,13 +253,16 @@ impl CoreServer {
             Arc::clone(&quotas),
         ));
         let service = Arc::new(CoreService {
-            store,
+            store: store.clone(),
             sessions,
             accounts,
             quotas,
             tasks,
             terminals,
             scheduler,
+            todos: todos::Todos::new(store.clone(), events.clone()),
+            profiles: profiles::Profiles::new(store.clone(), events.clone()),
+            mcp,
             events,
             version: self.version,
         });
@@ -245,6 +276,7 @@ impl CoreServer {
                         let connection = Connection {
                             service: Arc::clone(&service),
                             token: Arc::clone(&token),
+                            access: Access::Full,
                             greeted: false,
                         };
                         tokio::spawn(connection.serve(stream, peer));
@@ -303,6 +335,10 @@ struct CoreService {
     tasks: tasks::Tasks,
     terminals: terminals::Terminals,
     scheduler: Arc<scheduler::Scheduler>,
+    todos: todos::Todos,
+    profiles: profiles::Profiles,
+    /// Tells which conversation an MCP connection serves.
+    mcp: Arc<mcp::McpKey>,
     /// What every connection forwards to its client.
     events: broadcast::Sender<CoreEvent>,
     version: String,
@@ -381,6 +417,7 @@ impl CoreService {
             }
             NewConversation::NAME => {
                 self.handle(params, async |service, new: NewConversation| {
+                    let new = service.profiles.started(new).await?;
                     Ok(service.store.create_conversation(new).await?)
                 })
                 .await
@@ -751,6 +788,52 @@ impl CoreService {
                 })
                 .await
             }
+            ListProfiles::NAME => {
+                self.handle(params, async |service, _: ListProfiles| {
+                    Ok(service.store.list_profiles().await?)
+                })
+                .await
+            }
+            SaveProfile::NAME => {
+                self.handle(params, async |service, save: SaveProfile| {
+                    service.profiles.save(save).await
+                })
+                .await
+            }
+            ArchiveProfile::NAME => {
+                self.handle(params, async |service, archive: ArchiveProfile| {
+                    service.profiles.archive(&archive.id).await
+                })
+                .await
+            }
+            ListTodos::NAME => {
+                self.handle(params, async |service, list: ListTodos| {
+                    service.todos.list(&list.conversation_id).await
+                })
+                .await
+            }
+            CheckTodo::NAME => {
+                self.handle(params, async |service, check: CheckTodo| {
+                    service
+                        .todos
+                        .check(&check.conversation_id, &check.check)
+                        .await
+                })
+                .await
+            }
+            RemoveTodo::NAME => {
+                self.handle(params, async |service, remove: RemoveTodo| {
+                    service
+                        .todos
+                        .remove(
+                            &remove.conversation_id,
+                            &remove.group,
+                            remove.item.as_deref(),
+                        )
+                        .await
+                })
+                .await
+            }
             ListQuotas::NAME => {
                 self.handle(params, async |service, _: ListQuotas| {
                     Ok(service.quotas.list())
@@ -769,12 +852,147 @@ impl CoreService {
             )),
         }
     }
+
+    /// The tool sets `conversation`'s agent has
+    /// (`docs/specs/M5-agents.md` §2.3): a delegated child keeps no
+    /// to-dos of its own, and an agent kept from changing files runs no
+    /// commands either.
+    fn toolsets(conversation: &Conversation) -> McpToolsets {
+        let read_only = helm_agents::find_adapter(&conversation.agent_id)
+            .is_none_or(|adapter| adapter.read_only(&conversation.options));
+        McpToolsets {
+            todos: conversation.parent_id.is_none(),
+            commands: !read_only,
+        }
+    }
+
+    /// Where `conversation`'s agent runs a command: its own folder, or
+    /// the folder `inside` names within it.
+    async fn command_dir(
+        &self,
+        conversation: &Conversation,
+        inside: Option<&str>,
+    ) -> Result<PathBuf, RpcError> {
+        let root = self
+            .sessions
+            .working_directory(conversation)
+            .await
+            .map_err(RpcError::refused)?;
+        let Some(inside) = inside.filter(|inside| !inside.is_empty()) else {
+            return Ok(root);
+        };
+        let dir = files::ProjectFiles::new(&root)
+            .inside(inside, true)
+            .map_err(RpcError::refused)?;
+        if !dir.is_dir() {
+            return Err(RpcError::refused(format!("not a folder: {inside}")));
+        }
+        Ok(dir)
+    }
+
+    /// Conversation `id`, refused when its agent was not given the tool
+    /// `has` asks for.
+    async fn require(
+        &self,
+        id: &ConversationId,
+        has: impl FnOnce(&McpToolsets) -> bool,
+    ) -> Result<Conversation, RpcError> {
+        let conversation = self.store.existing_conversation(id).await?;
+        if has(&Self::toolsets(&conversation)) {
+            return Ok(conversation);
+        }
+        tracing::warn!("{} called a tool it was not given", id);
+        Err(RpcError::refused(
+            "this conversation does not have that tool",
+        ))
+    }
+
+    /// Serves `method` for the helm-mcp process of conversation `id`; it
+    /// reaches only `mcp.*`, always for its own conversation.
+    async fn dispatch_mcp(
+        &self,
+        id: &ConversationId,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, RpcError> {
+        match method {
+            McpTools::NAME => {
+                self.handle(params, async |service, _: McpTools| {
+                    let conversation =
+                        service.store.existing_conversation(id).await?;
+                    Ok(Self::toolsets(&conversation))
+                })
+                .await
+            }
+            McpListTodos::NAME => {
+                self.handle(params, async |service, _: McpListTodos| {
+                    service.require(id, |sets| sets.todos).await?;
+                    service.todos.list(id).await
+                })
+                .await
+            }
+            AddTodos::NAME => {
+                self.handle(params, async |service, add: AddTodos| {
+                    service.require(id, |sets| sets.todos).await?;
+                    service.todos.add(id, add).await
+                })
+                .await
+            }
+            McpCheckTodo::NAME => {
+                self.handle(params, async |service, check: McpCheckTodo| {
+                    service.require(id, |sets| sets.todos).await?;
+                    service.todos.check(id, &check.check).await
+                })
+                .await
+            }
+            RunCommand::NAME => {
+                self.handle(params, async |service, run: RunCommand| {
+                    let conversation =
+                        service.require(id, |sets| sets.commands).await?;
+                    let cwd = service
+                        .command_dir(&conversation, run.cwd.as_deref())
+                        .await?;
+                    service.terminals.run_command(id, &cwd, &run.command).await
+                })
+                .await
+            }
+            ReadCommand::NAME => {
+                self.handle(params, async |service, read: ReadCommand| {
+                    service.terminals.read_command(id, &read.id, read.tail)
+                })
+                .await
+            }
+            StopCommand::NAME => {
+                self.handle(params, async |service, stop: StopCommand| {
+                    service.require(id, |sets| sets.commands).await?;
+                    service.terminals.stop_command(id, &stop.id).await?;
+                    Ok(Ack {})
+                })
+                .await
+            }
+            other => Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                format!("an MCP connection cannot call {other}"),
+            )),
+        }
+    }
+}
+
+/// What a connection may reach, told by the token it presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Access {
+    /// The core's token: every client method.
+    Full,
+    /// A conversation's MCP token: that conversation's `mcp.*` methods.
+    Mcp(ConversationId),
 }
 
 /// One connected client.
 struct Connection {
     service: Arc<CoreService>,
     token: Arc<str>,
+    /// Set from the token when the WebSocket is accepted.
+    access: Access,
     /// Whether `system.hello` succeeded; nothing else is served before.
     greeted: bool,
 }
@@ -784,15 +1002,27 @@ impl Connection {
     /// answers its requests until it leaves.
     async fn serve(mut self, stream: TcpStream, peer: SocketAddr) {
         let token = Arc::clone(&self.token);
+        let service = Arc::clone(&self.service);
+        let access = &mut self.access;
         let authorize = move |request: &Request, response: Response| {
             let presented = request
                 .headers()
                 .get("authorization")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "));
-            match presented {
-                Some(given) if tokens_match(&token, given) => Ok(response),
-                _ => {
+            let granted = presented.and_then(|given| {
+                if tokens_match(&token, given) {
+                    Some(Access::Full)
+                } else {
+                    service.mcp.conversation(given).map(Access::Mcp)
+                }
+            });
+            match granted {
+                Some(granted) => {
+                    *access = granted;
+                    Ok(response)
+                }
+                None => {
                     let mut refusal = ErrorResponse::new(Some(
                         "missing or wrong token".to_owned(),
                     ));
@@ -812,7 +1042,9 @@ impl Connection {
                 return;
             }
         };
-        tracing::info!("client {} connected", peer);
+        tracing::info!("client {} connected as {:?}", peer, self.access);
+        // Only full clients follow what happens.
+        let follows = self.access == Access::Full;
 
         // Requests run concurrently (a `chat.send` may wait for an agent to
         // start); their responses and the core's notifications all leave
@@ -838,7 +1070,7 @@ impl Connection {
                     }
                 }
                 Some(response) = responded.recv() => serde_json::to_string(&response),
-                event = events.recv(), if self.greeted => match event {
+                event = events.recv(), if self.greeted && follows => match event {
                     Ok(event) => serde_json::to_string(&RpcNotification::from(event)),
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(
@@ -894,9 +1126,18 @@ impl Connection {
         } else {
             let service = Arc::clone(&self.service);
             let responses = responses.clone();
+            let access = self.access.clone();
             tokio::spawn(async move {
-                let result =
-                    service.dispatch(&request.method, request.params).await;
+                let result = match access {
+                    Access::Full => {
+                        service.dispatch(&request.method, request.params).await
+                    }
+                    Access::Mcp(id) => {
+                        service
+                            .dispatch_mcp(&id, &request.method, request.params)
+                            .await
+                    }
+                };
                 // The connection closed: nobody wants the answer.
                 let _ = responses.send(Self::respond(
                     request.id,
@@ -943,6 +1184,15 @@ impl Connection {
                     hello.protocol_version, CORE_PROTOCOL_VERSION
                 ),
             ));
+        }
+        // An MCP token says MCP client, and only it.
+        if (hello.client == ClientKind::Mcp)
+            != matches!(self.access, Access::Mcp(_))
+        {
+            return Err(RpcError::refused(format!(
+                "a {:?} client cannot use this token",
+                hello.client
+            )));
         }
         self.greeted = true;
         tracing::info!("{:?} client completed the handshake", hello.client);

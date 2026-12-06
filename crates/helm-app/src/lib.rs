@@ -16,12 +16,14 @@ mod listing;
 mod mentions;
 mod overview;
 mod palette;
+mod profiles;
 mod routines;
 mod search;
 mod sending;
 mod settings;
 mod shortcuts;
 mod split;
+mod todos;
 mod ui;
 mod workbench;
 
@@ -238,6 +240,9 @@ struct Workspace {
     /// The schedules page and its dialogs.
     #[builder(default = routines::Routines::builder().build())]
     routines: routines::Routines,
+    /// "My agents": saved profiles and their editor.
+    #[builder(default = profiles::MyAgents::builder().build())]
+    my_agents: profiles::MyAgents,
     /// The agent menu of "new conversation" is open.
     #[builder(default = signal(false))]
     agent_menu: Signal<bool>,
@@ -280,6 +285,9 @@ struct Workspace {
     /// The right panel's file, terminal and Git tabs.
     #[builder(default = workbench::Bench::builder().build())]
     bench: workbench::Bench,
+    /// The inspected conversation's to-dos.
+    #[builder(default = signal(None))]
+    todos: Signal<Option<helm_protocol::todo::ConversationTodos>>,
     /// Why the right panel has no changes to show.
     #[builder(default = signal(None))]
     inspector_note: Signal<Option<String>>,
@@ -348,6 +356,7 @@ impl Workspace {
                     self.load_agents().await;
                     self.load_tasks().await;
                     self.load_schedules().await;
+                    self.load_profiles().await;
                     self.load_accounts().await;
                 }
                 Err(error) => {
@@ -477,8 +486,14 @@ impl Workspace {
         });
     }
 
-    /// Creates an empty conversation in `project_id` and opens it.
-    fn new_conversation(self, agent_id: String, project_id: Option<ProjectId>) {
+    /// Creates an empty conversation in `project_id`, as `profile_id`
+    /// when given, and opens it.
+    fn new_conversation(
+        self,
+        agent_id: String,
+        project_id: Option<ProjectId>,
+        profile_id: Option<helm_protocol::profile::ProfileId>,
+    ) {
         self.task(async move {
             let Some(client) = self.client() else {
                 tracing::warn!("new conversation before the core connected");
@@ -490,6 +505,7 @@ impl Workspace {
                 .agent_id(agent_id)
                 .build();
             new.project_id = project_id;
+            new.profile_id = profile_id;
             match client.call(new).await {
                 Ok(conversation) => {
                     let id = conversation.id.clone();
@@ -580,20 +596,6 @@ impl Workspace {
         })
     }
 
-    /// The current page's title.
-    fn title(self) -> String {
-        match self.route.get() {
-            Route::Conversation(id) => self
-                .conversations
-                .with(|all| {
-                    all.iter().find(|c| c.id == id).map(|c| c.title.clone())
-                })
-                .unwrap_or_else(|| t!("会话").to_owned()),
-            Route::Task(_) => self.open_task_title(),
-            route => route.label().to_owned(),
-        }
-    }
-
     /// The raised look of the selected sidebar row (Antumi
     /// `.inbox-entry.selected`): the surface, bordered.
     fn raised(selected: bool) -> (AdaptiveColor, AdaptiveColor) {
@@ -679,7 +681,8 @@ impl Workspace {
                 view()
                     .px(px(8.0))
                     .gap(px(4.0))
-                    .child(Route::ENTRIES.map(|route| self.entry(route))),
+                    .child(Route::ENTRIES.map(|route| self.entry(route)))
+                    .child(self.pinned_profiles()),
             )
             .child(
                 view()
@@ -986,21 +989,7 @@ impl Workspace {
             ))
             .child(when(
                 showing(|route| matches!(route, Route::Agents)),
-                move || self.placeholder_page(),
-            ))
-    }
-
-    /// The page of a route that has none yet: its header alone.
-    fn placeholder_page(self) -> impl IntoElement {
-        view()
-            .flex_1()
-            .px(px(24.0))
-            .pt(px(20.0))
-            .child(ui::page_header(
-                move || SharedString::from(self.title()),
-                // shortcut: pages are placeholders until their milestones.
-                t!("此页在后续里程碑实现"),
-                view(),
+                move || self.profiles_page(),
             ))
     }
 
@@ -1099,6 +1088,7 @@ pub fn App() -> impl IntoElement {
     workspace.pane(chat::Side::Right).watch_mentions();
     workspace.watch_inspector();
     workspace.watch_workbench();
+    workspace.watch_todos();
     workspace.watch_board();
     workspace.bind_shortcuts();
     // Every terminal below runs on libghostty instead of nsh's emulator.

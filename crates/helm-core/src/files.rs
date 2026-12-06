@@ -37,7 +37,11 @@ impl<'a> ProjectFiles<'a> {
     /// whether the file itself must exist (a read) or only its folder (a
     /// write). A write to an existing path, a symlink included, is checked
     /// where it resolves, since writing follows a symlink.
-    fn inside(&self, path: &str, existing: bool) -> Result<PathBuf, String> {
+    pub(crate) fn inside(
+        &self,
+        path: &str,
+        existing: bool,
+    ) -> Result<PathBuf, String> {
         let relative = Path::new(path);
         let plain = relative
             .components()

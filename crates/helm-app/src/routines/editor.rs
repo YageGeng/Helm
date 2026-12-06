@@ -482,7 +482,9 @@ impl Workspace {
             .child(
                 view()
                     .w(px(680.0))
-                    .max_h(px(640.0))
+                    // A definite height: the scrolling body fills it, and
+                    // under a mere max height it would shrink to nothing.
+                    .h(px(600.0))
                     .rounded(px(14.0))
                     .border_1()
                     .border_color(move || theme().border)

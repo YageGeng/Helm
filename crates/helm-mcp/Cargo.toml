@@ -1,0 +1,27 @@
+[package]
+name = "helm-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+helm-client = { workspace = true }
+helm-protocol = { workspace = true, features = ["schema"] }
+
+# Async runtime
+tokio = { workspace = true, features = ["io-std"] }
+
+# Agent protocol
+rmcp = { workspace = true }
+
+# Serialization
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Errors and logging
+tracing = { workspace = true }

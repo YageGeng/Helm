@@ -834,13 +834,6 @@ impl Workspace {
             .with(|tasks| tasks.iter().find(|task| task.id == id).cloned())
     }
 
-    /// The title of the open task, for the title bar.
-    pub(crate) fn open_task_title(self) -> String {
-        self.open_task()
-            .map(|task| task.title)
-            .unwrap_or_else(|| t!("任务").to_owned())
-    }
-
     /// The title and status of task `id`, for the dependency lists.
     fn task_line(self, id: &TaskId) -> (String, Option<TaskStatus>) {
         self.tasks.with(|tasks| {

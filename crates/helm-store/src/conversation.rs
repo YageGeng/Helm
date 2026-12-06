@@ -30,8 +30,9 @@ impl Store {
             sqlx::query_as(
                 "INSERT INTO conversations
                      (id, kind, project_id, agent_id, parent_id, title,
-                      options, worktree, branch, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      options, worktree, branch, profile_id, created_at,
+                      updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  RETURNING *",
             )
             .bind(ConversationId::random())
@@ -43,6 +44,7 @@ impl Store {
             .bind(Json(&new.options))
             .bind(worktree.map(|(path, _)| path))
             .bind(worktree.map(|(_, branch)| branch))
+            .bind(&new.profile_id)
             .bind(now)
             .bind(now)
             .fetch_one(executor)
@@ -70,6 +72,17 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await,
         )
+    }
+
+    /// The conversation `id`, or [`StoreError::NotFound`] when there is
+    /// none.
+    pub async fn existing_conversation(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Conversation, StoreError> {
+        self.conversation(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("conversation {id}")))
     }
 
     /// Active (not archived) conversations of a project, or of no project

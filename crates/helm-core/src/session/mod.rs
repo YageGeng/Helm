@@ -13,6 +13,7 @@ mod queue;
 mod recorder;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use helm_agents::find_adapter;
@@ -35,6 +36,7 @@ use self::daemon::DaemonLink;
 use self::limits::{Pending, Resumes};
 use self::queue::Outgoing;
 use self::recorder::Recorder;
+use crate::mcp::McpKey;
 use crate::quotas::Quotas;
 
 /// Where a command's answer goes.
@@ -118,6 +120,8 @@ pub(crate) struct Sessions {
     quotas: Arc<Quotas>,
     /// Limits in a row and the go-ons waiting for a reset.
     resumes: Resumes,
+    /// Signs the helm-mcp entry every ACP session gets.
+    mcp: Arc<McpKey>,
     /// Connected on first use, so a core with no sessions needs no daemon.
     daemon: OnceCell<DaemonLink>,
     live: tokio::sync::Mutex<
@@ -133,16 +137,44 @@ impl Sessions {
         store: Store,
         events: broadcast::Sender<CoreEvent>,
         quotas: Arc<Quotas>,
+        mcp: Arc<McpKey>,
     ) -> Self {
         Self {
             paths,
             store,
             events,
             quotas,
+            mcp,
             resumes: Resumes::default(),
             daemon: OnceCell::new(),
             live: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Where `conversation`'s agent works: its task's worktree, its
+    /// project's folder, or `~/.helm/scratch` without a project.
+    pub(crate) async fn working_directory(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<PathBuf, String> {
+        // A task's conversation works in its worktree.
+        if let Some(worktree) = &conversation.worktree {
+            return Ok(PathBuf::from(worktree));
+        }
+        let Some(project_id) = &conversation.project_id else {
+            let scratch = self.paths.home().join("scratch");
+            std::fs::create_dir_all(&scratch).map_err(|error| {
+                format!("cannot create {}: {error}", scratch.display())
+            })?;
+            return Ok(scratch);
+        };
+        let project = self
+            .store
+            .project(project_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("project {project_id} is gone"))?;
+        Ok(project.path)
     }
 
     /// Ends the turns a previous core left running (§2.6).
@@ -294,10 +326,7 @@ impl Sessions {
         id: &ConversationId,
         action: &str,
     ) -> Result<Conversation, RpcError> {
-        let conversation =
-            self.store.conversation(id).await?.ok_or_else(|| {
-                RpcError::new(RpcError::NOT_FOUND, format!("conversation {id}"))
-            })?;
+        let conversation = self.store.existing_conversation(id).await?;
         if conversation.kind != ConversationKind::Chat {
             tracing::warn!("{} is not a chat: no {}", id, action);
             return Err(RpcError::new(
@@ -700,10 +729,7 @@ impl Sessions {
     /// Fails with `NOT_FOUND` unless the conversation exists and its agent
     /// is one Helm knows.
     async fn known(&self, id: &ConversationId) -> Result<(), RpcError> {
-        let conversation =
-            self.store.conversation(id).await?.ok_or_else(|| {
-                RpcError::new(RpcError::NOT_FOUND, format!("conversation {id}"))
-            })?;
+        let conversation = self.store.existing_conversation(id).await?;
         if find_adapter(&conversation.agent_id).is_none() {
             tracing::warn!(
                 "conversation {} names unknown agent {}",

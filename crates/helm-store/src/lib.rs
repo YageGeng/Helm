@@ -5,9 +5,11 @@
 mod account;
 mod chat_item;
 mod conversation;
+mod profile;
 mod project;
 mod schedule;
 mod task;
+mod todo;
 mod usage;
 
 use std::path::Path;

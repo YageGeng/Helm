@@ -122,6 +122,19 @@ pub trait AgentAdapter: Send + Sync {
     fn usage_limit(&self, _data: &serde_json::Value) -> Option<UsageLimit> {
         None
     }
+
+    /// Whether the session settings `options`, as a conversation keeps
+    /// them, keep the agent from changing files; Helm's own tools then
+    /// refuse to run commands for it.
+    fn read_only(&self, _options: &serde_json::Value) -> bool {
+        false
+    }
+
+    /// The settings that put the agent in its read-only mode; `None`
+    /// when it has none, so a read-only profile cannot run on it.
+    fn read_only_options(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Every agent Helm can run.
@@ -214,6 +227,14 @@ impl AgentAdapter for ClaudeAdapter {
     fn usage_limit(&self, data: &serde_json::Value) -> Option<UsageLimit> {
         UsageLimit::claude(data)
     }
+
+    fn read_only(&self, options: &serde_json::Value) -> bool {
+        options.get("mode").and_then(serde_json::Value::as_str) == Some("plan")
+    }
+
+    fn read_only_options(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "mode": "plan" }))
+    }
 }
 
 /// Codex, through `@agentclientprotocol/codex-acp`.
@@ -287,6 +308,17 @@ impl AgentAdapter for CodexAdapter {
 
     fn usage_limit(&self, data: &serde_json::Value) -> Option<UsageLimit> {
         UsageLimit::codex(data)
+    }
+
+    fn read_only(&self, options: &serde_json::Value) -> bool {
+        let said =
+            |key: &str| options.get(key).and_then(serde_json::Value::as_str);
+        said("mode") == Some("read-only")
+            || said("collaboration_mode") == Some("plan")
+    }
+
+    fn read_only_options(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "mode": "read-only" }))
     }
 }
 

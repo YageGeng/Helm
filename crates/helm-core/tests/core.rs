@@ -616,3 +616,118 @@ async fn schedules_are_checked_run_skipped_and_run_when_due() {
     assert_eq!(client.call(ListSchedules {}).await.unwrap().len(), 2);
     core.stop().await;
 }
+
+#[tokio::test]
+async fn profiles_are_checked_archived_and_start_chats() {
+    use helm_protocol::core::{ArchiveProfile, ListProfiles, SaveProfile};
+
+    let core = TestCore::start("profiles").await;
+    let (client, _events) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let reviewer = client
+        .call(
+            SaveProfile::builder()
+                .name("Reviewer")
+                .description("Reads diffs")
+                .instructions("Review carefully.")
+                .agent_id("codex-acp")
+                .options(serde_json::json!({ "model": "gpt-5" }))
+                .read_only(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert!(reviewer.read_only);
+
+    // Every check of §3.2 refuses, and writes nothing.
+    let refused = |save: SaveProfile| {
+        let client = &client;
+        async move { client.call(save).await.unwrap_err().to_string() }
+    };
+    let same_name = refused(
+        SaveProfile::builder()
+            .name(" reviewer ")
+            .agent_id("codex-acp")
+            .build(),
+    )
+    .await;
+    assert!(same_name.contains("already called"), "{same_name}");
+    let unknown =
+        refused(SaveProfile::builder().name("X").agent_id("nobody").build())
+            .await;
+    assert!(unknown.contains("unknown agent"), "{unknown}");
+    let no_mode = refused(
+        SaveProfile::builder()
+            .name("X")
+            .agent_id("gemini")
+            .read_only(true)
+            .build(),
+    )
+    .await;
+    assert!(no_mode.contains("no read-only mode"), "{no_mode}");
+    let mut itself = SaveProfile::builder()
+        .name("Reviewer")
+        .agent_id("codex-acp")
+        .callable(Some(vec![reviewer.id.clone()]))
+        .build();
+    itself.id = Some(reviewer.id.clone());
+    let itself = refused(itself).await;
+    assert!(itself.contains("itself"), "{itself}");
+    let empty = refused(
+        SaveProfile::builder()
+            .name("  ")
+            .agent_id("codex-acp")
+            .build(),
+    )
+    .await;
+    assert!(empty.contains("1 to 60"), "{empty}");
+    assert_eq!(client.call(ListProfiles {}).await.unwrap().len(), 1);
+
+    // A chat started as it takes its agent and settings, read-only on top.
+    let mut new = NewConversation::builder()
+        .kind(ConversationKind::Chat)
+        .agent_id("claude-acp")
+        .profile_id(reviewer.id.clone())
+        .build();
+    new.options = serde_json::json!({ "model": "ignored" });
+    let chat = client.call(new.clone()).await.unwrap();
+    assert_eq!(chat.agent_id, "codex-acp");
+    assert_eq!(chat.profile_id.as_ref(), Some(&reviewer.id));
+    assert_eq!(
+        chat.options,
+        serde_json::json!({ "model": "gpt-5", "mode": "read-only" })
+    );
+
+    // Archived: kept by its chats, starts no new one, frees its name.
+    let archived = client
+        .call(ArchiveProfile {
+            id: reviewer.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(archived.archived_at.is_some());
+    let late = client.call(new).await.unwrap_err().to_string();
+    assert!(late.contains("archived"), "{late}");
+    let callee = refused(
+        SaveProfile::builder()
+            .name("Lead")
+            .agent_id("codex-acp")
+            .callable(Some(vec![reviewer.id.clone()]))
+            .build(),
+    )
+    .await;
+    assert!(callee.contains("archived"), "{callee}");
+    client
+        .call(
+            SaveProfile::builder()
+                .name("Reviewer")
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.call(ListProfiles {}).await.unwrap().len(), 2);
+    core.stop().await;
+}

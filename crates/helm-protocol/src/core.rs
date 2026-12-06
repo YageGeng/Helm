@@ -14,9 +14,11 @@ use crate::model::{
     Conversation, ConversationId, NewConversation, NewProject, NewTask,
     Project, ProjectId, Task, TaskId, TaskStatus, UsageSummary,
 };
+use crate::profile::{AgentProfile, ProfileId};
 use crate::schedule::{
     Schedule, ScheduleId, ScheduleRun, ScheduleSpec, ScheduleTarget,
 };
+use crate::todo::{ConversationTodos, NewTodoItem, TodoGroup};
 
 /// Version of the client ↔ core protocol; `system.hello` refuses others.
 pub const CORE_PROTOCOL_VERSION: u32 = 1;
@@ -40,6 +42,9 @@ pub enum ClientKind {
     Desktop,
     /// The Android app, through the phone link.
     Mobile,
+    /// A helm-mcp process serving one conversation's agent; it connects
+    /// with that conversation's MCP token and may call only `mcp.*`.
+    Mcp,
 }
 
 /// Params of `system.hello`, the first request of every connection.
@@ -744,6 +749,183 @@ pub struct MarkScheduleSeen {
     pub id: ScheduleId,
 }
 
+/// Params of `todo.list`: a conversation's to-dos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTodos {
+    pub conversation_id: ConversationId,
+}
+
+/// Which item to tick, or untick, in a group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TodoCheck {
+    /// The group's id.
+    pub group: String,
+    /// The item's id; leave it out to apply to every item of the group.
+    #[serde(default)]
+    pub item: Option<String>,
+    /// `true` (the default) ticks it off, `false` opens it again.
+    #[serde(default = "TodoCheck::ticked")]
+    pub done: bool,
+}
+
+impl TodoCheck {
+    /// The default of `done`.
+    fn ticked() -> bool {
+        true
+    }
+}
+
+/// Params of `todo.check`: the user ticks an item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckTodo {
+    pub conversation_id: ConversationId,
+    #[serde(flatten)]
+    pub check: TodoCheck,
+}
+
+/// Params of `todo.remove`: the user drops an item, or a whole group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveTodo {
+    pub conversation_id: ConversationId,
+    pub group: String,
+    /// `None` drops the group.
+    pub item: Option<String>,
+}
+
+/// Params of `mcp.tools`: which tool sets the calling conversation has.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTools {}
+
+/// Result of `mcp.tools` (`docs/specs/M5-agents.md` §2.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolsets {
+    /// `todo_list`, `todo_add`, `todo_check`.
+    pub todos: bool,
+    /// `terminal_run` and `terminal_stop`; `terminal_read` is always
+    /// there. Not in a read-only conversation.
+    pub commands: bool,
+}
+
+/// Params of `mcp.todo_list`: the calling conversation's to-dos.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpListTodos {}
+
+/// Params of `mcp.todo_add`: items for a group of the calling
+/// conversation, found by id or by title, else new.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AddTodos {
+    /// The group's title, 1-120 characters; items join an open group of
+    /// the same title.
+    pub title: String,
+    /// 1-30 items; ones the group already has are skipped.
+    pub items: Vec<NewTodoItem>,
+    /// Add to this group (by id) instead of matching the title.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Params of `mcp.todo_check`: the agent ticks an item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpCheckTodo {
+    #[serde(flatten)]
+    pub check: TodoCheck,
+}
+
+/// Params of `mcp.terminal_run`: a command in a new terminal of the
+/// calling conversation's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RunCommand {
+    /// The shell command, 1-4000 characters.
+    pub command: String,
+    /// A folder inside the conversation's folder to run it in, relative;
+    /// its root when left out.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// Params of `mcp.terminal_read`: what a command printed so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReadCommand {
+    /// The terminal id `terminal_run` returned.
+    pub id: String,
+    /// How many characters of the end of the output, 200-50000; 8000
+    /// when left out.
+    #[serde(default)]
+    pub tail: Option<usize>,
+}
+
+/// Params of `mcp.terminal_stop`: ends a command and closes its terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StopCommand {
+    /// The terminal id `terminal_run` returned.
+    pub id: String,
+}
+
+/// A command an agent ran and what it printed, without terminal escapes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutput {
+    pub terminal_id: String,
+    pub command: String,
+    /// The folder it runs in.
+    pub cwd: String,
+    pub running: bool,
+    /// Its exit code once it exited on its own.
+    pub exit_code: Option<i32>,
+    /// The end of what it printed.
+    pub output: String,
+    /// Whether earlier output was left out.
+    pub truncated: bool,
+}
+
+/// Params of `profile.list`: every profile, archived ones included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListProfiles {}
+
+/// Params of `profile.save`: a new profile without `id`, else the
+/// profile's new fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TypedBuilder)]
+pub struct SaveProfile {
+    #[builder(default, setter(strip_option))]
+    #[serde(default)]
+    pub id: Option<ProfileId>,
+    #[builder(setter(into))]
+    pub name: String,
+    #[builder(default, setter(into))]
+    #[serde(default)]
+    pub description: String,
+    #[builder(default, setter(into))]
+    #[serde(default)]
+    pub instructions: String,
+    #[builder(setter(into))]
+    pub agent_id: String,
+    #[builder(default = serde_json::json!({}))]
+    #[serde(default)]
+    pub options: serde_json::Value,
+    #[builder(default)]
+    #[serde(default)]
+    pub read_only: bool,
+    /// `None` lets it delegate to every profile.
+    #[builder(default)]
+    #[serde(default)]
+    pub callable: Option<Vec<ProfileId>>,
+    #[builder(default)]
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Params of `profile.archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveProfile {
+    pub id: ProfileId,
+}
+
 /// The empty result of methods that only succeed or fail.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {}
@@ -816,6 +998,19 @@ core_methods! {
     RunSchedule => "schedule.run_now", ScheduleRun;
     ListScheduleRuns => "schedule.runs", Vec<ScheduleRun>;
     MarkScheduleSeen => "schedule.mark_seen", Ack;
+    ListTodos => "todo.list", Vec<TodoGroup>;
+    CheckTodo => "todo.check", Vec<TodoGroup>;
+    RemoveTodo => "todo.remove", Vec<TodoGroup>;
+    McpTools => "mcp.tools", McpToolsets;
+    McpListTodos => "mcp.todo_list", Vec<TodoGroup>;
+    AddTodos => "mcp.todo_add", Vec<TodoGroup>;
+    McpCheckTodo => "mcp.todo_check", Vec<TodoGroup>;
+    ListProfiles => "profile.list", Vec<AgentProfile>;
+    SaveProfile => "profile.save", AgentProfile;
+    ArchiveProfile => "profile.archive", AgentProfile;
+    RunCommand => "mcp.terminal_run", CommandOutput;
+    ReadCommand => "mcp.terminal_read", CommandOutput;
+    StopCommand => "mcp.terminal_stop", Ack;
 }
 
 /// A notification the core sends, typed.
@@ -870,6 +1065,12 @@ pub enum CoreEvent {
     /// A schedule was deleted.
     #[serde(rename = "schedule.removed")]
     ScheduleRemoved(ScheduleId),
+    /// A profile was created, changed or archived.
+    #[serde(rename = "profile.changed")]
+    ProfileChanged(AgentProfile),
+    /// A conversation's to-dos changed; every group it has.
+    #[serde(rename = "todo.changed")]
+    TodosChanged(ConversationTodos),
 }
 
 impl From<CoreEvent> for RpcNotification {

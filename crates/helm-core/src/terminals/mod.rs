@@ -1,5 +1,8 @@
 //! Shells in pseudo-terminals, hosted by the daemon like agents, for the
-//! workbench's terminal panel (`docs/specs/M3-tasks.md` §5.1).
+//! workbench's terminal panel (`docs/specs/M3-tasks.md` §5.1), and the
+//! commands agents run through helm-mcp (`docs/specs/M5-agents.md` §2.3).
+
+mod commands;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,13 +16,52 @@ use helm_protocol::daemon::{
 };
 use tokio::sync::{broadcast, oneshot};
 
+use self::commands::{CommandLog, Kept};
 use crate::session::Sessions;
+
+/// Where a terminal's output goes: to the clients, which show the
+/// shells they open, or to the log an agent reads its command through.
+enum Sink {
+    Clients(broadcast::Sender<CoreEvent>),
+    Log(Arc<Mutex<CommandLog>>),
+}
+
+impl Sink {
+    /// Takes what terminal `terminal_id` printed.
+    fn output(&self, terminal_id: &str, data: String) {
+        match self {
+            Self::Clients(events) => {
+                let _ =
+                    events.send(CoreEvent::TerminalOutput(TerminalOutput {
+                        terminal_id: terminal_id.to_owned(),
+                        data,
+                    }));
+            }
+            Self::Log(log) => Terminals::lock(log).push(&data),
+        }
+    }
+
+    /// Notes that terminal `terminal_id` ended with `code`.
+    fn exited(&self, terminal_id: String, code: Option<i32>) {
+        match self {
+            Self::Clients(events) => {
+                let _ = events.send(CoreEvent::TerminalExit(TerminalExit {
+                    terminal_id,
+                    code,
+                }));
+            }
+            Self::Log(log) => Terminals::lock(log).exited(code),
+        }
+    }
+}
 
 /// Every terminal the core opened, which alone clients may drive.
 pub(crate) struct Terminals {
     sessions: Arc<Sessions>,
     events: broadcast::Sender<CoreEvent>,
     open: Arc<Mutex<HashSet<ProcessId>>>,
+    /// The commands agents ran, newest last, for `terminal_read`.
+    commands: Mutex<Vec<Kept>>,
 }
 
 impl Terminals {
@@ -33,14 +75,13 @@ impl Terminals {
             sessions,
             events,
             open: Arc::default(),
+            commands: Mutex::default(),
         }
     }
 
-    /// Locks the open set; a panic elsewhere must not wedge it.
-    fn lock(
-        open: &Mutex<HashSet<ProcessId>>,
-    ) -> MutexGuard<'_, HashSet<ProcessId>> {
-        open.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Locks `held`; a panic elsewhere must not wedge it.
+    fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+        held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The process of `terminal_id`, if the core opened it and it runs;
@@ -74,18 +115,20 @@ impl Terminals {
         let shell =
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
         let launch = Launch::builder().command(shell).cwd(cwd).build();
-        let (opened, _exit) = self.run(launch, cols, rows).await?;
+        let (opened, _exit) = self.run(launch, cols, rows, None).await?;
         Ok(opened)
     }
 
     /// Runs `launch` in a terminal clients can drive like a shell (an
     /// account's login, `docs/specs/M5-accounts.md` §3.3); the receiver
     /// gets its exit code, `None` when killed or the daemon was lost.
+    /// `log`, when given, keeps what it prints and how it ended.
     pub(crate) async fn run(
         &self,
         mut launch: Launch,
         cols: u16,
         rows: u16,
+        log: Option<Arc<Mutex<CommandLog>>>,
     ) -> Result<(TerminalOpened, oneshot::Receiver<Option<i32>>), RpcError>
     {
         let daemon = self.sessions.daemon().await?;
@@ -120,25 +163,19 @@ impl Terminals {
             cwd.display()
         );
 
-        let events = self.events.clone();
+        let sink =
+            log.map_or_else(|| Sink::Clients(self.events.clone()), Sink::Log);
         let open = Arc::clone(&self.open);
         let terminal_id = id.0.clone();
         let (exit, exit_code) = oneshot::channel();
         if !attached.buffer.is_empty() {
-            let _ = events.send(CoreEvent::TerminalOutput(TerminalOutput {
-                terminal_id: terminal_id.clone(),
-                data: attached.buffer,
-            }));
+            sink.output(&terminal_id, attached.buffer);
         }
         tokio::spawn(async move {
             let status = loop {
                 tokio::select! {
                     data = output.recv() => match data {
-                        Some(data) => {
-                            let _ = events.send(CoreEvent::TerminalOutput(
-                                TerminalOutput { terminal_id: terminal_id.clone(), data },
-                            ));
-                        }
+                        Some(data) => sink.output(&terminal_id, data),
                         // The route closed: on an exit its status follows
                         // at once; on a lost daemon it never comes.
                         None => break (&mut exited).await.ok(),
@@ -150,10 +187,7 @@ impl Terminals {
             // The daemon link releases the exited process.
             Self::lock(&open).remove(&ProcessId(terminal_id.clone()));
             let code = status.and_then(|status| status.code);
-            let _ = events.send(CoreEvent::TerminalExit(TerminalExit {
-                terminal_id,
-                code,
-            }));
+            sink.exited(terminal_id, code);
             // Nobody waits for a plain shell's exit.
             let _ = exit.send(code);
         });

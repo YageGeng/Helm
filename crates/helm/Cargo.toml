@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 helm-core = { workspace = true }
 helm-daemon = { workspace = true }
+helm-mcp = { workspace = true }
 helm-protocol = { workspace = true }
 helm-store = { workspace = true }
 
@@ -20,4 +21,20 @@ tokio = { workspace = true, features = ["signal"] }
 # Errors and logging
 anyhow = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+helm-client = { workspace = true }
+
+# Async runtime
+tokio = { workspace = true, features = ["io-util", "process", "time"] }
+
+# Cryptography
+blake2 = { workspace = true }
+
+# Serialization
+hex = { workspace = true }
+serde_json = { workspace = true }
+
+# Errors and logging
 tracing-subscriber = { workspace = true }

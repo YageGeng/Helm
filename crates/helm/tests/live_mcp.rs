@@ -1,0 +1,227 @@
+//! The real `codex-acp` calling Helm's tools through `helm mcp`
+//! (`docs/specs/M5-agents.md` §2, step 5.4a).
+//!
+//! Needs the network (npx fetches the adapter) and a local Codex login.
+
+use std::time::Duration;
+
+use helm_client::CoreClient;
+use helm_core::CoreServer;
+use helm_daemon::Server;
+use helm_protocol::HelmPaths;
+use helm_protocol::core::{
+    ClientKind, CoreEndpoint, CoreEvent, ListChatItems, ListTodos,
+    RespondPermission, RpcNotification, SaveProfile, SendMessage,
+};
+use helm_protocol::model::{
+    ChatContent, ConversationId, ConversationKind, NewConversation, NewProject,
+    StopReason, TurnEnd,
+};
+use helm_protocol::todo::TodoOwner;
+use helm_store::Store;
+use tokio::sync::{mpsc, oneshot};
+
+/// Longest the turn may take.
+const TURN: Duration = Duration::from_secs(240);
+
+/// Sends `text` to `chat`, allows any permission the agent asks for and
+/// waits for the turn's end; the end and the agent's last message.
+async fn turn(
+    client: &CoreClient,
+    events: &mut mpsc::UnboundedReceiver<RpcNotification>,
+    chat: &ConversationId,
+    text: &str,
+) -> (TurnEnd, String) {
+    client
+        .call(
+            SendMessage::builder()
+                .conversation_id(chat.clone())
+                .text(text)
+                .build(),
+        )
+        .await
+        .expect("turn starts");
+    let mut reply = String::new();
+    let end = tokio::time::timeout(TURN, async {
+        loop {
+            let notification = events.recv().await.expect("core connected");
+            let Ok(CoreEvent::ChatItem(item)) =
+                CoreEvent::try_from(notification)
+            else {
+                continue;
+            };
+            if item.conversation_id != *chat {
+                continue;
+            }
+            match ChatContent::try_from(&item) {
+                Ok(ChatContent::AgentMessage { text }) => reply = text,
+                Ok(ChatContent::Permission(asked))
+                    if asked.outcome.is_none() =>
+                {
+                    let allow = asked
+                        .options
+                        .iter()
+                        .find(|option| option.kind.starts_with("allow"))
+                        .expect("an allow option");
+                    client
+                        .call(RespondPermission {
+                            conversation_id: chat.clone(),
+                            request_id: asked.request_id.clone(),
+                            option_id: Some(allow.option_id.clone()),
+                        })
+                        .await
+                        .expect("answered");
+                }
+                Ok(ChatContent::TurnEnd(end)) => return end,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn ended in time");
+    (end, reply)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_keeps_todos_through_helm_mcp() {
+    // `RUST_LOG=helm_core=info` shows the session's lifecycle.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let home = std::env::temp_dir()
+        .join(format!("helm-live-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let paths = HelmPaths::new(&home);
+    let daemon = Server::bind(&paths.daemon_socket(), "test")
+        .await
+        .expect("daemon binds");
+    let (stop_daemon, daemon_stopped) = oneshot::channel::<()>();
+    let daemon_served = tokio::spawn(daemon.run(async {
+        let _ = daemon_stopped.await;
+    }));
+    let core = CoreServer::bind(&paths, "test")
+        .await
+        .expect("core binds")
+        .mcp_command(env!("CARGO_BIN_EXE_helm"));
+    let store = Store::open(&paths.database()).await.expect("store opens");
+    let (stop_core, core_stopped) = oneshot::channel::<()>();
+    let core_served = tokio::spawn(core.run(store, async {
+        let _ = core_stopped.await;
+    }));
+
+    let endpoint: CoreEndpoint = serde_json::from_slice(
+        &std::fs::read(paths.core_file()).expect("core.json"),
+    )
+    .expect("parses");
+    let (client, mut events) =
+        CoreClient::connect(&endpoint, ClientKind::Desktop)
+            .await
+            .expect("connects");
+    let project = client
+        .call(NewProject {
+            path: work.clone(),
+            name: "work".into(),
+            color: None,
+        })
+        .await
+        .expect("project");
+    let chat = client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .project_id(project.id.clone())
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .expect("chat");
+    let (end, _) = turn(
+        &client,
+        &mut events,
+        &chat.id,
+        "Call the todo_add tool of the helm MCP server once: title \"Ship\", \
+         one item \"Write the notes\" for the user. Do nothing else, then \
+         reply with the word todo-ok.",
+    )
+    .await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "{end:?}");
+
+    let groups = client
+        .call(ListTodos {
+            conversation_id: chat.id.clone(),
+        })
+        .await
+        .expect("to-dos");
+    let group = groups.first().expect("codex added a group");
+    assert_eq!(group.title, "Ship");
+    let item = group.items.first().expect("an item");
+    assert_eq!(item.text, "Write the notes");
+    assert_eq!(item.owner, TodoOwner::User);
+
+    // 5.4b: a command run through Helm's terminal, its output read back;
+    // 42 is only printed if a shell ran it.
+    let (end, reply) = turn(
+        &client,
+        &mut events,
+        &chat.id,
+        "Call the terminal_run tool of the helm MCP server once with the \
+         command: echo term-ok-$((40+2)) . Then reply with exactly the line \
+         it printed, nothing else.",
+    )
+    .await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "{end:?}");
+    assert!(reply.contains("term-ok-42"), "reply: {reply:?}");
+
+    // 5.4c: a chat started as a profile follows its role; the brief goes
+    // to the agent but never into the chat.
+    let profile = client
+        .call(
+            SaveProfile::builder()
+                .name("Fruit")
+                .instructions(
+                    "End every reply with the exact token PINEAPPLE-7 on its \
+                     own line.",
+                )
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .expect("profile saved");
+    let mut new = NewConversation::builder()
+        .kind(ConversationKind::Chat)
+        .agent_id("codex-acp")
+        .profile_id(profile.id)
+        .build();
+    new.project_id = Some(project.id);
+    let as_profile = client.call(new).await.expect("chat as profile");
+    let asked = "Reply with one short greeting.";
+    let (end, reply) = turn(&client, &mut events, &as_profile.id, asked).await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "{end:?}");
+    assert!(reply.contains("PINEAPPLE-7"), "reply: {reply:?}");
+    let items = client
+        .call(ListChatItems {
+            conversation_id: as_profile.id,
+            after: None,
+            before: None,
+            limit: 100,
+        })
+        .await
+        .expect("items");
+    let said: Vec<String> = items
+        .iter()
+        .filter_map(|item| match ChatContent::try_from(item) {
+            Ok(ChatContent::UserMessage { text, .. }) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, [asked]);
+
+    let _ = stop_core.send(());
+    core_served.await.expect("core stops");
+    let _ = stop_daemon.send(());
+    daemon_served.await.expect("daemon stops");
+    let _ = std::fs::remove_dir_all(&home);
+}

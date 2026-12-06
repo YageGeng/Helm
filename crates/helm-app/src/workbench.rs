@@ -36,12 +36,18 @@ pub(crate) enum PanelTab {
     Files,
     Terminal,
     Git,
+    Todos,
 }
 
 impl PanelTab {
     /// In tab-bar order.
-    const ALL: [Self; 4] =
-        [Self::Changes, Self::Files, Self::Terminal, Self::Git];
+    const ALL: [Self; 5] = [
+        Self::Changes,
+        Self::Files,
+        Self::Terminal,
+        Self::Git,
+        Self::Todos,
+    ];
 
     /// Its name on the tab bar.
     fn label(self) -> String {
@@ -50,6 +56,7 @@ impl PanelTab {
             Self::Files => t!("文件"),
             Self::Terminal => t!("终端"),
             Self::Git => "Git".to_owned(),
+            Self::Todos => t!("待办"),
         }
     }
 
@@ -60,6 +67,7 @@ impl PanelTab {
             Self::Files => Icon::Folder,
             Self::Terminal => Icon::Terminal,
             Self::Git => Icon::Git,
+            Self::Todos => Icon::Check,
         }
     }
 }
@@ -468,7 +476,7 @@ impl Workspace {
         match tab {
             PanelTab::Files => self.load_files(dir),
             PanelTab::Git => self.load_git(dir),
-            PanelTab::Changes | PanelTab::Terminal => {}
+            PanelTab::Changes | PanelTab::Terminal | PanelTab::Todos => {}
         }
     }
 
@@ -514,6 +522,14 @@ impl Workspace {
                             .text_size(px(SMALL))
                             .font_weight(FontWeight::MEDIUM),
                     )
+                    .child(when(tab == PanelTab::Todos, move || {
+                        text(move || match self.open_todos() {
+                            0 => String::new(),
+                            open => open.to_string(),
+                        })
+                        .text_size(px(SMALL))
+                        .text_color(token("text-muted"))
+                    }))
                     .child(when(tab == PanelTab::Changes, move || {
                         text(move || {
                             self.changes
@@ -542,6 +558,7 @@ impl Workspace {
                 self.terminal_pane()
             }))
             .child(when(showing(PanelTab::Git), move || self.git_pane()))
+            .child(when(showing(PanelTab::Todos), move || self.todos_pane()))
     }
 
     /// What a tab shows without a folder.

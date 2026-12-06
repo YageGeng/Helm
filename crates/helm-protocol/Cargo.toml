@@ -11,12 +11,15 @@ workspace = true
 [features]
 # Row derives for helm-store.
 sqlx = ["dep:sqlx"]
+# JSON Schemas of the params agents send through helm-mcp.
+schema = ["dep:schemars"]
 
 [dependencies]
 # Storage
 sqlx = { workspace = true, optional = true }
 
 # Serialization
+schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 typed-builder = { workspace = true }

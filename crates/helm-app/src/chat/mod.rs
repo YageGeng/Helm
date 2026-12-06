@@ -369,6 +369,8 @@ impl Workspace {
                 self.schedule_changed(schedule)
             }
             CoreEvent::ScheduleRemoved(id) => self.schedule_removed(&id),
+            CoreEvent::TodosChanged(todos) => self.todos_changed(todos),
+            CoreEvent::ProfileChanged(profile) => self.profile_changed(profile),
         }
     }
 }

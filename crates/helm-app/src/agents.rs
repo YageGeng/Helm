@@ -98,6 +98,7 @@ impl Workspace {
                 move || self.projects.with(|all| !all.is_empty()),
                 move || self.chat_projects(),
             ))
+            .child(self.profile_menu_rows())
             .child(each(
                 move || self.agents.get(),
                 |agent: &AgentInfo| agent.id.clone(),
@@ -133,6 +134,7 @@ impl Workspace {
                                 self.new_conversation(
                                     id.clone(),
                                     self.new_in.get_untracked(),
+                                    None,
                                 );
                             })
                     } else {

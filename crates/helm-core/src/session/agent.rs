@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigValueId,
     SessionCursorsCapabilities, SessionId, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionModeRequest,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
 use agent_client_protocol::{Agent, Client, UntypedMessage};
 use helm_agents::{AgentAdapter, DaemonLines, UsageLimit, find_adapter};
@@ -81,6 +81,29 @@ struct Live {
     cwd: PathBuf,
     /// The agent's adapter, which reads its usage-limit errors.
     adapter: &'static dyn AgentAdapter,
+    /// The profile's brief, for the first prompt of a new ACP session.
+    brief: PendingBrief,
+}
+
+/// A profile's brief waiting for the first prompt of a new ACP session
+/// (`docs/specs/M5-agents.md` §3.3); a loaded session has it already.
+struct PendingBrief(std::sync::Mutex<Option<String>>);
+
+impl PendingBrief {
+    /// `blocks` led by the brief, as its own block the chat never shows,
+    /// the first time; as they are after.
+    fn lead(&self, blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let brief = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        brief
+            .map(|brief| ContentBlock::Text(TextContent::new(brief)))
+            .into_iter()
+            .chain(blocks)
+            .collect()
+    }
 }
 
 /// What `open` learns of the session and the agent.
@@ -88,6 +111,9 @@ struct Opened {
     session_id: SessionId,
     takes_images: bool,
     steers: bool,
+    /// The profile's brief when the session is new; a loaded one has it
+    /// in its history.
+    brief: Option<String>,
 }
 
 /// One conversation's running session.
@@ -167,7 +193,7 @@ impl AgentSession {
             .ok_or_else(|| {
                 format!("conversation {} is gone", self.conversation_id)
             })?;
-        let cwd = self.working_directory(&conversation).await?;
+        let cwd = self.sessions.working_directory(&conversation).await?;
         let daemon = self
             .sessions
             .daemon()
@@ -220,32 +246,6 @@ impl AgentSession {
             })
             .await
             .map_err(|error| format!("ACP connection failed: {error}"))?
-    }
-
-    /// The project's folder, or `~/.helm/scratch` without a project.
-    async fn working_directory(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<PathBuf, String> {
-        // A task's conversation works in its worktree.
-        if let Some(worktree) = &conversation.worktree {
-            return Ok(PathBuf::from(worktree));
-        }
-        let Some(project_id) = &conversation.project_id else {
-            let scratch = self.sessions.paths.home().join("scratch");
-            std::fs::create_dir_all(&scratch).map_err(|error| {
-                format!("cannot create {}: {error}", scratch.display())
-            })?;
-            return Ok(scratch);
-        };
-        let project = self
-            .sessions
-            .store
-            .project(project_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("project {project_id} is gone"))?;
-        Ok(project.path)
     }
 
     /// The prepared directory of the account the conversation runs as;
@@ -372,6 +372,7 @@ impl AgentSession {
             steers: opened.steers,
             cwd,
             adapter,
+            brief: PendingBrief(std::sync::Mutex::new(opened.brief)),
         };
         // Streamed text is stored and told in batches; this sends the
         // last batch when no chunk follows it.
@@ -440,15 +441,18 @@ impl AgentSession {
             conversation.id,
             steers
         );
+        // Helm's own tools, for this conversation alone (M5-agents §2.1).
+        let mcp_servers = vec![self.sessions.mcp.server(&conversation.id)];
+        let mut brief = None;
         let session_id = match (&conversation.acp_session_id, can_load) {
             (Some(stored), true) => {
                 let session_id = SessionId::new(stored.clone());
                 self.recorder.set_replaying(true).await;
                 let loaded = connection
-                    .send_request(LoadSessionRequest::new(
-                        session_id.clone(),
-                        cwd,
-                    ))
+                    .send_request(
+                        LoadSessionRequest::new(session_id.clone(), cwd)
+                            .mcp_servers(mcp_servers),
+                    )
                     .block_task()
                     .await;
                 self.recorder.set_replaying(false).await;
@@ -469,8 +473,11 @@ impl AgentSession {
                 session_id
             }
             _ => {
+                brief = self.brief(conversation).await?;
                 let opened = connection
-                    .send_request(NewSessionRequest::new(cwd))
+                    .send_request(
+                        NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+                    )
                     .block_task()
                     .await
                     .map_err(|error| {
@@ -531,7 +538,39 @@ impl AgentSession {
             session_id,
             takes_images,
             steers,
+            brief,
         })
+    }
+
+    /// What `conversation`'s profile tells a new ACP session; `None`
+    /// without a profile.
+    async fn brief(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Option<String>, String> {
+        let Some(id) = &conversation.profile_id else {
+            return Ok(None);
+        };
+        let profile = self
+            .sessions
+            .store
+            .profile(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(profile) = profile else {
+            tracing::warn!(
+                "profile {} of {} is gone; no brief sent",
+                id,
+                conversation.id
+            );
+            return Ok(None);
+        };
+        tracing::info!(
+            "{} will brief its new session as {}",
+            conversation.id,
+            profile.name
+        );
+        Ok(Some(crate::profiles::Brief(&profile).to_string()))
     }
 
     /// Sets `id` to `value` at the agent, the way `route` says.
@@ -658,7 +697,10 @@ impl AgentSession {
         blocks: Vec<ContentBlock>,
     ) -> Result<TurnStarted, RpcError> {
         let turn_id = self.recorder.begin_turn(text, files).await?;
-        let prompt = PromptRequest::new(live.session_id.clone(), blocks);
+        let prompt = PromptRequest::new(
+            live.session_id.clone(),
+            live.brief.lead(blocks),
+        );
         let sender = live.connection.clone();
         let recorder = Arc::clone(&self.recorder);
         let ended = live.ended.clone();
@@ -1131,5 +1173,18 @@ impl AgentSession {
                 let _ = reply.send(set);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_brief_leads_the_first_prompt_only() {
+        let text = |said: &str| ContentBlock::Text(TextContent::new(said));
+        let brief = PendingBrief(std::sync::Mutex::new(Some("role".into())));
+        assert_eq!(brief.lead(vec![text("hi")]), [text("role"), text("hi")]);
+        assert_eq!(brief.lead(vec![text("again")]), [text("again")]);
     }
 }

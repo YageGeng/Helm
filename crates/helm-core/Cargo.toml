@@ -29,6 +29,7 @@ rustix = { workspace = true }
 agent-client-protocol = { workspace = true }
 
 # Cryptography
+blake2 = { workspace = true }
 getrandom = { workspace = true }
 
 # Serialization
