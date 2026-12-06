@@ -2193,6 +2193,7 @@ name = "helm-store"
 version = "0.1.0"
 dependencies = [
  "helm-protocol",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",

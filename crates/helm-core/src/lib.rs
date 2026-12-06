@@ -27,9 +27,9 @@ use helm_protocol::core::{
     GetConfig, GetGitStatus, GetQueue, GetTaskChanges, GetTaskDiff, GitCommit,
     Handoff, ListAccounts, ListAgents, ListChatItems, ListConversations,
     ListDirFiles, ListFiles, ListProjects, ListQuotas, ListTasks, LoginAccount,
-    MoveTask, OpenTerminal, ReadFile, RefreshQuotas, RenameAccount, ReopenTask,
-    ResizeTerminal, RespondPermission, RpcError, RpcNotification, RpcOutcome,
-    RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
+    MarkRead, MoveTask, OpenTerminal, ReadFile, RefreshQuotas, RenameAccount,
+    ReopenTask, ResizeTerminal, RespondPermission, RpcError, RpcNotification,
+    RpcOutcome, RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
     SetConversationAccount, StartTask, SubmitTask, SystemHello,
     SystemHelloResult, Unqueue, UpdateTask, WriteFile, WriteTerminal,
 };
@@ -661,6 +661,12 @@ impl CoreService {
             Handoff::NAME => {
                 self.handle(params, async |service, handoff: Handoff| {
                     service.sessions.handoff(handoff).await
+                })
+                .await
+            }
+            MarkRead::NAME => {
+                self.handle(params, async |service, read: MarkRead| {
+                    service.sessions.mark_read(&read.conversation_id).await
                 })
                 .await
             }

@@ -579,8 +579,7 @@ impl ChatPane {
         // One the core moved to is still 自动.
         let chosen = conversation
             .account_id
-            .filter(|_| conversation.account_pinned)
-            .map(AccountId);
+            .filter(|_| conversation.account_pinned);
         (!accounts.is_empty()).then_some((accounts, chosen))
     }
 

@@ -74,7 +74,6 @@ pub struct ListProjects {}
 pub struct ListConversations {
     /// Project whose conversations to list; `None` lists those of no
     /// project.
-    #[serde(default)]
     pub project_id: Option<ProjectId>,
 }
 
@@ -85,11 +84,9 @@ pub struct ListChatItems {
     pub conversation_id: ConversationId,
     /// Items after this seq, oldest first: what a client holding up to it
     /// is missing.
-    #[serde(default)]
     pub after: Option<i64>,
     /// Items before this seq (when `after` is unset); both unset gives the
     /// latest page.
-    #[serde(default)]
     pub before: Option<i64>,
     /// Most items to return.
     #[serde(default = "default_page")]
@@ -187,7 +184,6 @@ pub struct TurnStarted {
     /// queued instead.
     pub turn_id: String,
     /// The queued message, when the message waits for the running turn.
-    #[serde(default)]
     pub queued_id: Option<String>,
 }
 
@@ -221,7 +217,6 @@ pub struct ListFiles {
 /// Params of `task.list`: a project's tasks, or every task for `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTasks {
-    #[serde(default)]
     pub project_id: Option<ProjectId>,
 }
 
@@ -230,16 +225,12 @@ pub struct ListTasks {
 pub struct UpdateTask {
     pub id: TaskId,
     #[builder(default, setter(strip_option, into))]
-    #[serde(default)]
     pub title: Option<String>,
     #[builder(default, setter(strip_option, into))]
-    #[serde(default)]
     pub body: Option<String>,
     #[builder(default, setter(strip_option, into))]
-    #[serde(default)]
     pub agent_id: Option<String>,
     #[builder(default, setter(strip_option))]
-    #[serde(default)]
     pub depends_on: Option<Vec<TaskId>>,
 }
 
@@ -347,16 +338,13 @@ pub struct ChangedFile {
     pub path: String,
     /// Where a renamed file was.
     #[builder(default, setter(strip_option, into))]
-    #[serde(default)]
     pub old_path: Option<String>,
     pub kind: ChangeKind,
     /// Lines added; `None` for binary or untracked files.
     #[builder(default)]
-    #[serde(default)]
     pub additions: Option<u32>,
     /// Lines removed; `None` for binary or untracked files.
     #[builder(default)]
-    #[serde(default)]
     pub deletions: Option<u32>,
 }
 
@@ -397,9 +385,7 @@ impl FileDiff {
 /// project's folder. The core resolves it, so clients never send paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkDir {
-    #[serde(default)]
     pub task_id: Option<TaskId>,
-    #[serde(default)]
     pub project_id: Option<ProjectId>,
 }
 
@@ -452,7 +438,6 @@ pub struct TerminalOutput {
 pub struct TerminalExit {
     pub terminal_id: String,
     /// Exit code, when the shell exited on its own.
-    #[serde(default)]
     pub code: Option<i32>,
 }
 
@@ -501,7 +486,6 @@ pub struct GetGitStatus {
 pub struct GitStatus {
     /// `None` on a detached `HEAD`.
     #[builder(default)]
-    #[serde(default)]
     pub branch: Option<String>,
     /// Commits not on the upstream yet; 0 without an upstream.
     #[builder(default)]
@@ -576,7 +560,6 @@ pub struct RespondPermission {
     /// The request, as its `permission` item names it.
     pub request_id: String,
     /// The chosen option; `None` cancels the request.
-    #[serde(default)]
     pub option_id: Option<String>,
 }
 
@@ -623,7 +606,6 @@ pub struct Handoff {
     /// The agent that goes on.
     pub agent_id: String,
     /// What the user adds for it.
-    #[serde(default)]
     pub note: Option<String>,
 }
 
@@ -636,6 +618,14 @@ pub struct ForkConversation {
     pub conversation_id: ConversationId,
     /// The user message it forks before.
     pub seq: i64,
+}
+
+/// Params of `conversation.mark_read`: a client showed the
+/// conversation, so its last turn is no news any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkRead {
+    /// Which conversation.
+    pub conversation_id: ConversationId,
 }
 
 /// Params of `conversation.cancel_resume`: the core does not go on by
@@ -652,7 +642,6 @@ pub struct CancelResume {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetConversationAccount {
     pub conversation_id: ConversationId,
-    #[serde(default)]
     pub account_id: Option<AccountId>,
 }
 
@@ -752,6 +741,7 @@ core_methods! {
     ForkConversation => "conversation.fork", Conversation;
     ListQuotas => "account.quotas", Vec<AccountQuota>;
     RefreshQuotas => "account.quota_refresh", Vec<AccountQuota>;
+    MarkRead => "conversation.mark_read", Ack;
 }
 
 /// A notification the core sends, typed.

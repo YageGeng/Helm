@@ -542,3 +542,59 @@ async fn only_an_untitled_conversation_is_named() {
     let named = store.conversation(&untitled.id).await.unwrap().unwrap();
     assert_eq!(named.title, "first");
 }
+
+#[tokio::test]
+async fn unread_and_queue_are_kept_without_reordering() {
+    let (store, _) = open("unread-queue").await;
+    let chat = store
+        .create_conversation(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    store.set_conversation_unread(&chat.id, true).await.unwrap();
+    let marked = store.conversation(&chat.id).await.unwrap().unwrap();
+    assert!(marked.unread);
+    assert_eq!(
+        marked.updated_at, chat.updated_at,
+        "the list keeps its order"
+    );
+
+    assert_eq!(
+        store
+            .conversation_queue::<serde_json::Value>(&chat.id)
+            .await
+            .unwrap(),
+        None
+    );
+    let entries = serde_json::json!({ "entries": [{ "text": "next" }] });
+    store
+        .set_conversation_queue(&chat.id, Some(&entries))
+        .await
+        .unwrap();
+    store
+        .set_conversation_queue(&chat.id, Some(&entries))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .conversation_queue::<serde_json::Value>(&chat.id)
+            .await
+            .unwrap(),
+        Some(entries)
+    );
+    store
+        .set_conversation_queue(&chat.id, None::<&serde_json::Value>)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .conversation_queue::<serde_json::Value>(&chat.id)
+            .await
+            .unwrap(),
+        None
+    );
+}

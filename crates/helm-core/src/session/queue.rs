@@ -9,9 +9,10 @@ use agent_client_protocol::v1::schema::{
 
 use helm_protocol::core::{ImageInput, QueueState, QueuedMessage};
 use helm_protocol::model::ConversationId;
+use serde::{Deserialize, Serialize};
 
 /// A message to send: its text and images.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Outgoing {
     pub(super) text: String,
     pub(super) images: Vec<ImageInput>,
@@ -40,7 +41,7 @@ impl Outgoing {
 }
 
 /// One queued message.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     id: String,
     message: Outgoing,
@@ -48,16 +49,34 @@ struct Entry {
     urgent: bool,
 }
 
-/// A session's queue. `shortcut:` it lives in the core's memory and dies
-/// with it; store it when queues must outlive a core restart.
-#[derive(Debug, Default)]
+/// A session's queue; the recorder keeps it in the store after each
+/// change, so it outlives the core.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Queue {
     entries: VecDeque<Entry>,
     /// The last turn did not end normally: wait for the user.
+    #[serde(skip)]
     held: bool,
 }
 
 impl Queue {
+    /// A queue kept before its session ended: the turn it waited for
+    /// died with it, so what is left waits for the user.
+    pub(super) fn restored(mut self) -> Self {
+        self.held = !self.entries.is_empty();
+        self
+    }
+
+    /// Whether nothing waits.
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// How many messages wait.
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Queues `text`; an `urgent` one goes first. Its id.
     pub(super) fn push(&mut self, message: Outgoing, urgent: bool) -> String {
         let id = uuid::Uuid::new_v4().to_string();
@@ -168,5 +187,21 @@ mod tests {
         let later = left.items.first().expect("one left");
         assert!(queue.remove(&later.id));
         assert!(!queue.remove(&later.id), "removed once");
+    }
+
+    #[test]
+    fn a_restored_queue_keeps_its_order_and_waits() {
+        let mut queue = Queue::default();
+        queue.push(text("one"), false);
+        queue.push(text("urgent"), true);
+        let kept = serde_json::to_value(&queue).expect("serializes");
+        let mut restored = serde_json::from_value::<Queue>(kept)
+            .expect("deserializes")
+            .restored();
+        assert_eq!(restored.next(true), Some(text("urgent")));
+        assert_eq!(restored.next(true), None, "held for the user");
+        restored.release();
+        assert_eq!(restored.next(true), Some(text("one")));
+        assert!(!Queue::default().restored().held, "nothing to hold");
     }
 }

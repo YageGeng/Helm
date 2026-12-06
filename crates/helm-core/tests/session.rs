@@ -417,6 +417,17 @@ async fn codex_conversation_through_the_core() {
         .expect("handed over");
     assert_eq!(to.project_id, conversation.project_id);
     assert_ne!(to.id, conversation.id);
+    let from = watcher
+        .client
+        .call(ListConversations {
+            project_id: conversation.project_id.clone(),
+        })
+        .await
+        .expect("conversations")
+        .into_iter()
+        .find(|c| c.id == conversation.id)
+        .expect("the handed-over conversation");
+    assert_eq!(to.options, from.options, "the same agent keeps settings");
     let mut taker = Watcher::connect(&paths, to.id.clone()).await;
     let end = taker.turn_end().await;
     assert_eq!(

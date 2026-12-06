@@ -4,7 +4,8 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use helm_protocol::model::{Conversation, ConversationStatus};
+use helm_protocol::core::MarkRead;
+use helm_protocol::model::{Conversation, ConversationId, ConversationStatus};
 use nsh_base::theme;
 use nsh_core::element::AdaptiveColor;
 use nsh_core::notifications::Notification;
@@ -96,12 +97,14 @@ impl Workspace {
             if lifecycle() != Lifecycle::Active {
                 return;
             }
-            if let Route::Conversation(id) = self.route.get()
-                && self.unread.with_untracked(|unread| unread.contains(&id))
-            {
-                self.unread.update(|unread| {
-                    unread.remove(&id);
-                });
+            let Route::Conversation(id) = self.route.get() else {
+                return;
+            };
+            let unread = self
+                .conversations
+                .with(|all| all.iter().any(|c| c.id == id && c.unread));
+            if unread {
+                self.mark_read(id);
             }
         });
         self.task(async move {
@@ -118,8 +121,29 @@ impl Workspace {
         });
     }
 
-    /// Marks and announces what `conversation` going from `before` to its
-    /// status means for the user (§2.8).
+    /// Clears `id`'s unread mark here at once, and at the core so other
+    /// clients and the next start see it read.
+    fn mark_read(self, id: ConversationId) {
+        self.conversations.update(|all| {
+            if let Some(shown) = all.iter_mut().find(|c| c.id == id) {
+                shown.unread = false;
+            }
+        });
+        self.task(async move {
+            let Some(client) = self.client() else {
+                return;
+            };
+            let read = MarkRead {
+                conversation_id: id.clone(),
+            };
+            if let Err(error) = client.call(read).await {
+                tracing::warn!("marking {} read failed: {}", id, error);
+            }
+        });
+    }
+
+    /// Announces what `conversation` going from `before` to its status
+    /// means for the user (§2.8); the core marks a turn's end unread.
     pub(crate) fn status_changed(
         self,
         before: ConversationStatus,
@@ -146,11 +170,6 @@ impl Workspace {
         if seen {
             return;
         }
-        if after != ConversationStatus::Waiting {
-            self.unread.update(|unread| {
-                unread.insert(conversation.id.clone());
-            });
-        }
         let notification = Notification::new(
             conversation.id.0.clone(),
             title.clone(),
@@ -175,12 +194,7 @@ impl Workspace {
         self,
         conversation: ReadSignal<Conversation>,
     ) -> impl IntoElement {
-        let mark = move || {
-            conversation.with(|c| {
-                let unread = self.unread.with(|unread| unread.contains(&c.id));
-                Mark::of(c.status, unread)
-            })
-        };
+        let mark = move || conversation.with(|c| Mark::of(c.status, c.unread));
         view()
             .w(px(12.0))
             .h(px(12.0))

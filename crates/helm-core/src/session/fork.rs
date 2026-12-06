@@ -46,9 +46,15 @@ impl Sessions {
         };
         let session = match fork_cursor {
             Some(cursor) => Some(self.fork_session(id, cursor).await?),
-            // A chat starts with the user's message: before the first one
-            // there is nothing to keep.
-            None if fork.seq == 1 => None,
+            // Before the chat's first item the agent has nothing to keep.
+            None if self
+                .store
+                .chat_items_before(id, fork.seq, 1)
+                .await?
+                .is_empty() =>
+            {
+                None
+            }
             None => {
                 tracing::warn!("{} has no fork point at {}", id, fork.seq);
                 return Err(RpcError::new(

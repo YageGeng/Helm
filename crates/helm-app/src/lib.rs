@@ -23,14 +23,13 @@ mod split;
 mod ui;
 mod workbench;
 
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use helm_client::CoreClient;
 use helm_protocol::core::{ListConversations, ListProjects};
 use helm_protocol::model::{
     Conversation, ConversationId, ConversationKind, NewConversation,
-    NewProject, Project,
+    NewProject, Project, ProjectId,
 };
 use nsh_base::theme;
 use nsh_base::{h_resizable, resizable_panel};
@@ -225,9 +224,6 @@ struct Workspace {
     projects: Signal<Vec<Project>>,
     #[builder(default = signal(Vec::new()))]
     conversations: Signal<Vec<Conversation>>,
-    /// Conversations whose last turn ended unseen.
-    #[builder(default = signal(HashSet::new()))]
-    unread: Signal<HashSet<ConversationId>>,
     /// Now, in Unix milliseconds, advanced each minute for relative times.
     #[builder(default = signal(listing::now_ms()))]
     now: Signal<i64>,
@@ -237,6 +233,9 @@ struct Workspace {
     /// The agent menu of "new conversation" is open.
     #[builder(default = signal(false))]
     agent_menu: Signal<bool>,
+    /// The project a conversation from the agent menu works in.
+    #[builder(default = signal(None))]
+    new_in: Signal<Option<ProjectId>>,
     /// The two chat columns; only the left shows unless split (§6.2).
     #[builder(default = stored(Vec::new()))]
     panes: Stored<Vec<chat::ChatPane>>,
@@ -469,20 +468,19 @@ impl Workspace {
         });
     }
 
-    /// Creates an empty conversation of no project and opens it.
-    fn new_conversation(self, agent_id: String) {
+    /// Creates an empty conversation in `project_id` and opens it.
+    fn new_conversation(self, agent_id: String, project_id: Option<ProjectId>) {
         self.task(async move {
             let Some(client) = self.client() else {
                 tracing::warn!("new conversation before the core connected");
                 return;
             };
-            // shortcut: no project; a project picker comes with the project
-            // pages.
             // Untitled: the core names it after its first message.
-            let new = NewConversation::builder()
+            let mut new = NewConversation::builder()
                 .kind(ConversationKind::Chat)
                 .agent_id(agent_id)
                 .build();
+            new.project_id = project_id;
             match client.call(new).await {
                 Ok(conversation) => {
                     let id = conversation.id.clone();

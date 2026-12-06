@@ -77,7 +77,6 @@ pub struct NewProject {
     /// Name shown in the sidebar.
     pub name: String,
     /// Folder color.
-    #[serde(default)]
     pub color: Option<String>,
 }
 
@@ -147,15 +146,12 @@ pub struct Conversation {
     pub project_id: Option<ProjectId>,
     /// Agent adapter id (`codex-acp`).
     pub agent_id: String,
-    /// Account it runs as (an [`AccountId`]'s text); `None` is the agent's
-    /// default login. Kept a plain string: the field predates accounts.
+    /// Account it runs as; `None` is the agent's default login.
     #[builder(default)]
-    #[serde(default)]
-    pub account_id: Option<String>,
+    pub account_id: Option<AccountId>,
     /// The user chose `account_id`; otherwise the core may move it to
     /// another account when the quota runs out.
     #[builder(default)]
-    #[serde(default)]
     pub account_pinned: bool,
     /// Agent profile it was started from.
     #[builder(default)]
@@ -188,6 +184,9 @@ pub struct Conversation {
     pub created_at: i64,
     /// When it last changed; the list is sorted by it.
     pub updated_at: i64,
+    /// A turn ended that no client has shown yet.
+    #[builder(default)]
+    pub unread: bool,
 }
 
 /// What a new conversation needs.
@@ -197,14 +196,12 @@ pub struct NewConversation {
     pub kind: ConversationKind,
     /// Project it works in.
     #[builder(default, setter(strip_option))]
-    #[serde(default)]
     pub project_id: Option<ProjectId>,
     /// Agent adapter id.
     #[builder(setter(into))]
     pub agent_id: String,
     /// Conversation that delegated this one.
     #[builder(default, setter(strip_option))]
-    #[serde(default)]
     pub parent_id: Option<ConversationId>,
     /// Title shown in the list.
     #[builder(default, setter(into))]
@@ -342,15 +339,12 @@ pub struct ToolCallItem {
     pub status: String,
     /// ACP tool call content (text, diffs, terminals), as sent.
     #[builder(default)]
-    #[serde(default)]
     pub content: serde_json::Value,
     /// Files it touches, as sent.
     #[builder(default)]
-    #[serde(default)]
     pub locations: serde_json::Value,
     /// Its input, as sent.
     #[builder(default)]
-    #[serde(default)]
     pub raw_input: Option<serde_json::Value>,
 }
 
@@ -378,15 +372,12 @@ pub struct PermissionItem {
     pub options: Vec<PermissionChoice>,
     /// The ACP tool kind it is for; `switch_mode` is a plan to approve.
     #[builder(default)]
-    #[serde(default)]
     pub kind: Option<String>,
     /// The plan to approve, for a `switch_mode` request.
     #[builder(default)]
-    #[serde(default)]
     pub plan: Option<String>,
     /// The answer; `None` while waiting.
     #[builder(default)]
-    #[serde(default)]
     pub outcome: Option<PermissionOutcome>,
 }
 
@@ -417,10 +408,8 @@ pub struct TurnEnd {
     /// Why it ended, normalized across agents.
     pub stop_reason: StopReason,
     /// What went wrong, for `error`.
-    #[serde(default)]
     pub error: Option<String>,
     /// From the user's message to the end.
-    #[serde(default)]
     pub duration_ms: u64,
 }
 
@@ -428,14 +417,11 @@ pub struct TurnEnd {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLimitItem {
     /// When the quota comes back, in Unix milliseconds, if known.
-    #[serde(default)]
     pub resets_at: Option<i64>,
     /// The name of the account the conversation moved to, if it did.
-    #[serde(default)]
     pub switched_to: Option<String>,
     /// When the core goes on by itself, in Unix milliseconds; `None` once
     /// cancelled or when it will not.
-    #[serde(default)]
     pub continue_at: Option<i64>,
 }
 
@@ -471,7 +457,6 @@ pub struct ConfigOption {
     pub name: String,
     /// `mode`, `model`, `thought_level`, ... as ACP names its category.
     #[builder(default)]
-    #[serde(default)]
     pub category: Option<String>,
     /// The chosen value.
     #[builder(setter(into))]
@@ -488,7 +473,6 @@ pub struct ConfigChoice {
     /// What the user sees.
     pub name: String,
     /// A longer explanation, if the agent gives one.
-    #[serde(default)]
     pub description: Option<String>,
 }
 
@@ -618,11 +602,9 @@ pub struct TurnUsage {
     /// The account the turn ran on, `None` for the user's own login. Read
     /// back from the table; a recorded turn takes its conversation's.
     #[builder(default)]
-    #[serde(default)]
     pub account_id: Option<AccountId>,
     /// The model the turn ran on, when the agent names one.
     #[builder(default)]
-    #[serde(default)]
     pub model: Option<String>,
     /// Input tokens, cached ones included.
     pub input_tokens: i64,
@@ -631,7 +613,6 @@ pub struct TurnUsage {
     pub cached_tokens: i64,
     /// The turn's cost in millionths of `Cost::currency`, when known.
     #[builder(default)]
-    #[serde(default)]
     pub cost_micros: Option<i64>,
     /// Unix milliseconds.
     pub at: i64,
@@ -651,18 +632,15 @@ pub struct Account {
     pub label: String,
     /// Who is signed in; `None` until a login succeeds.
     #[builder(default)]
-    #[serde(default)]
     pub email: Option<String>,
     /// Its configuration directory, `<helm home>/accounts/<agent>/<id>`.
     #[cfg_attr(feature = "sqlx", sqlx(try_from = "String"))]
     pub home_dir: PathBuf,
     /// Unix milliseconds until which its quota is used up.
     #[builder(default)]
-    #[serde(default)]
     pub limited_until: Option<i64>,
     /// When a session last ran on it, in Unix milliseconds.
     #[builder(default)]
-    #[serde(default)]
     pub last_used_at: Option<i64>,
     pub created_at: i64,
 }
@@ -676,7 +654,6 @@ pub struct QuotaWindow {
     /// How much of it is used, 0–100.
     pub used_percent: f64,
     /// When it resets, in Unix milliseconds, when known.
-    #[serde(default)]
     pub resets_at: Option<i64>,
 }
 
@@ -687,12 +664,10 @@ pub struct AccountQuota {
     pub account_id: AccountId,
     /// Its windows; empty when the reading failed.
     #[builder(default)]
-    #[serde(default)]
     pub windows: Vec<QuotaWindow>,
     /// When it was read, in Unix milliseconds.
     pub checked_at: i64,
     /// Why the reading failed, without any credential.
     #[builder(default)]
-    #[serde(default)]
     pub error: Option<String>,
 }

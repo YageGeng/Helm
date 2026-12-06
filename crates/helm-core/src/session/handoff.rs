@@ -132,10 +132,18 @@ impl Sessions {
         // minutes (seen with codex): wait for it to be gone.
         self.stop(id).await;
         self.agent_gone(id).await;
+        // Settings are kept by the agent's own ids, so only the same agent
+        // takes them over (mode, reasoning effort, ...).
+        let options = if handoff.agent_id == from.agent_id {
+            from.options.clone()
+        } else {
+            serde_json::json!({})
+        };
         let mut new = NewConversation::builder()
             .kind(ConversationKind::Chat)
             .agent_id(handoff.agent_id)
             .title(from.title.clone())
+            .options(options)
             .build();
         new.project_id = from.project_id.clone();
         let to = self.store.create_conversation(new).await?;

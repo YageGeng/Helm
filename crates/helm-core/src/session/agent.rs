@@ -21,8 +21,8 @@ use helm_agents::{AgentAdapter, DaemonLines, UsageLimit, find_adapter};
 use helm_protocol::core::{Ack, CoreEvent, Delivery, RpcError, TurnStarted};
 use helm_protocol::daemon::{Io, List, ProcessId, Spawn};
 use helm_protocol::model::{
-    AccountId, ChatContent, ConfigOption, Conversation, ConversationId,
-    StopReason, UsageLimitItem,
+    ChatContent, ConfigOption, Conversation, ConversationId, StopReason,
+    UsageLimitItem,
 };
 use helm_store::now_ms;
 use tokio::sync::{mpsc, oneshot};
@@ -256,7 +256,7 @@ impl AgentSession {
         adapter: &dyn helm_agents::AgentAdapter,
         conversation: &Conversation,
     ) -> Result<Option<PathBuf>, String> {
-        let Some(id) = conversation.account_id.clone().map(AccountId) else {
+        let Some(id) = conversation.account_id.clone() else {
             return Ok(None);
         };
         let account = self
@@ -853,7 +853,7 @@ impl AgentSession {
             quotas: &quotas,
             now: now_ms(),
         };
-        let current = conversation.account_id.clone().map(AccountId);
+        let current = conversation.account_id.clone();
         let hit = LimitHit {
             resets_at: limit.resets_at.or_else(|| {
                 current

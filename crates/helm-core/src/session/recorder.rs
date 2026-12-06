@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, Cost as AcpCost, CursorUpdate, Plan, PromptResponse,
-    RequestPermissionRequest, SessionUpdate, StopReason as AcpStopReason,
-    ToolCall, ToolCallUpdate, Usage as AcpUsage,
+    ContentBlock, ContentChunk, Cost as AcpCost, CursorUpdate, MessageId, Plan,
+    PromptResponse, RequestPermissionRequest, SessionUpdate,
+    StopReason as AcpStopReason, ToolCall, ToolCallUpdate, Usage as AcpUsage,
 };
 use helm_protocol::core::{ConversationConfig, CoreEvent, RpcError};
 use helm_protocol::model::{
@@ -48,6 +48,9 @@ pub(super) const TEXT_FLUSH: Duration = Duration::from_millis(150);
 /// reach the store and clients at most every [`TEXT_FLUSH`].
 struct OpenText {
     kind: TextKind,
+    /// The agent's id for the message, when it gives one: a new id starts
+    /// a new item even when no other update came between.
+    message_id: Option<MessageId>,
     seq: i64,
     text: String,
     /// Chunks came since the item was last stored.
@@ -218,17 +221,74 @@ impl Recorder {
         }
     }
 
-    /// Runs `change` on the queue, then tells clients how it stands.
+    /// Runs `change` on the queue, keeps it in the store when it held or
+    /// holds messages, then tells clients how it stands.
     pub(crate) async fn with_queue<R>(
         &self,
         change: impl FnOnce(&mut Queue) -> R,
     ) -> R {
         let mut state = self.state.lock().await;
+        let was_empty = state.queue.is_empty();
         let result = change(&mut state.queue);
-        let _ = self.events.send(CoreEvent::QueueChanged(
-            state.queue.state(&self.conversation_id),
-        ));
+        let queue = &state.queue;
+        // Turn ends and sends to an idle chat touch an empty queue: no
+        // write. `shortcut:` the whole queue is rewritten with its images
+        // on each change; store entries one per row if big queues appear.
+        if !(was_empty && queue.is_empty())
+            && let Err(error) = self
+                .store
+                .set_conversation_queue(
+                    &self.conversation_id,
+                    (!queue.is_empty()).then_some(queue),
+                )
+                .await
+        {
+            tracing::error!(
+                "keeping the queue of {} failed: {}",
+                self.conversation_id,
+                error
+            );
+        }
+        let _ = self
+            .events
+            .send(CoreEvent::QueueChanged(queue.state(&self.conversation_id)));
         result
+    }
+
+    /// Takes up the queue the store kept for the conversation, held for
+    /// the user (see [`Queue::restored`]).
+    pub(crate) async fn restore_queue(&self) {
+        let id = &self.conversation_id;
+        match self.store.conversation_queue::<Queue>(id).await {
+            Ok(Some(queue)) => {
+                let queue = queue.restored();
+                tracing::info!(
+                    "restored the queue of {}: {} waiting",
+                    id,
+                    queue.len()
+                );
+                self.state.lock().await.queue = queue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // An unreadable queue would stay forever, as an empty one
+                // is never written: drop it.
+                tracing::error!(
+                    "restoring the queue of {} failed, dropping it: {}",
+                    id,
+                    error
+                );
+                if let Err(error) =
+                    self.store.set_conversation_queue(id, None::<&Queue>).await
+                {
+                    tracing::error!(
+                        "dropping the queue of {} failed: {}",
+                        id,
+                        error
+                    );
+                }
+            }
+        }
     }
 
     /// The queue as clients see it.
@@ -588,19 +648,31 @@ impl Recorder {
         };
         let text = match &update {
             SessionUpdate::AgentMessageChunk(chunk) => {
-                Some((TextKind::Agent, &chunk.content))
+                Some((TextKind::Agent, chunk))
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
-                Some((TextKind::Thought, &chunk.content))
+                Some((TextKind::Thought, chunk))
             }
             _ => None,
         };
-        if let Some((kind, content)) = text {
+        if let Some((
+            kind,
+            ContentChunk {
+                content,
+                message_id,
+                ..
+            },
+        )) = text
+        {
             let ContentBlock::Text(chunk) = content else {
                 return;
             };
             match turn.open_text.as_mut() {
-                Some(open) if open.kind == kind => {
+                Some(open)
+                    if open.kind == kind
+                        && (message_id.is_none()
+                            || open.message_id == *message_id) =>
+                {
                     open.text.push_str(&chunk.text);
                     open.dirty = true;
                     if open.flushed.elapsed() >= TEXT_FLUSH {
@@ -616,6 +688,7 @@ impl Recorder {
                     {
                         turn.open_text = Some(OpenText {
                             kind,
+                            message_id: message_id.clone(),
                             seq,
                             text,
                             dirty: false,
@@ -923,6 +996,19 @@ impl Recorder {
         } else {
             ConversationStatus::Idle
         };
+        // News until a client shows it (`conversation.mark_read`); told
+        // with the status below.
+        if let Err(error) = self
+            .store
+            .set_conversation_unread(&self.conversation_id, true)
+            .await
+        {
+            tracing::warn!(
+                "marking {} unread failed: {}",
+                self.conversation_id,
+                error
+            );
+        }
         self.set_status(status).await;
         Some(stop_reason)
     }
@@ -1140,6 +1226,34 @@ mod tests {
             .and_then(|item| item.payload.get("text"))
             .and_then(|text| text.as_str());
         assert_eq!(text, Some("ab"));
+    }
+
+    #[tokio::test]
+    async fn a_new_message_id_starts_a_new_item() {
+        let (recorder, store, _told) = recorder("message-id").await;
+        recorder
+            .begin_turn("hi".into(), Vec::new())
+            .await
+            .expect("turn");
+        let chunk_of = |text: &str, id: &str| {
+            SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                    .message_id(id),
+            )
+        };
+        recorder.update(chunk_of("70 ", "a")).await;
+        recorder.update(chunk_of("71", "a")).await;
+        recorder.update(chunk_of("1 2 3", "b")).await;
+        recorder.flush().await;
+        let items = store
+            .chat_items_after(&recorder.conversation_id, 1, 10)
+            .await
+            .expect("items");
+        let texts: Vec<_> = items
+            .iter()
+            .filter_map(|item| item.payload.get("text")?.as_str())
+            .collect();
+        assert_eq!(texts, ["70 71", "1 2 3"]);
     }
 
     #[tokio::test]

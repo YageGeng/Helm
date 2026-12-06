@@ -1,5 +1,5 @@
-//! The composer's setting pickers: permission mode, model and reasoning
-//! effort, as the conversation's agent offers them
+//! The composer's setting pickers: permission mode, model, reasoning
+//! effort and plan mode, as the conversation's agent offers them
 //! (`docs/specs/M2-session.md` §2.9, 2.4a).
 
 use helm_protocol::core::{GetConfig, SetConfig};
@@ -13,10 +13,12 @@ use crate::{Icon, PAGE_READING, SMALL, token};
 
 /// The categories the composer shows, in order, with what screen readers
 /// call each picker.
-const PICKERS: [(&str, &str); 3] = [
+const PICKERS: [(&str, &str); 4] = [
     ("mode", "权限模式"),
     ("model", "模型"),
     ("thought_level", "推理强度"),
+    // codex's own category: default or plan (§5.2 plan card).
+    ("collaboration_mode", "协作模式"),
 ];
 
 /// The name of `option`'s chosen value.

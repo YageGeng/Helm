@@ -219,9 +219,19 @@ core 里有一个 `UsageService`，每 5 分钟查一次每个已登录账号，
 - **在旧消息处分叉（回退）**：ACP 不能就地改写会话，所以「回退」做成分叉新会话。客户端在 `initialize` 声明 `session.cursors`；codex 在第 2 个及以后的回合开始时发 `cursor_update`，指向这条用户消息之前的位置。recorder 把回合里第一个可分叉的 cursor 记在这条用户消息上（`ChatContent::UserMessage.fork_cursor`，可选字段）。新方法 `conversation.fork { conversation_id, seq }`：
   - 在第一条用户消息处分叉：不需要智能体，直接建一个空的新会话。
   - 其它位置：让原会话的智能体 `session/fork` 到这个 cursor，拿到新的 ACP 会话 id；然后**停掉原会话的智能体进程**（探测确认：原进程活着时，新会话被它锁住，别的进程 `session/load` 会得到 `thread_active_writer`；`session/close` 也解不开锁，只有进程退出才行）。
-  - 新会话复制原会话的智能体、项目、标题、设置、账号和「手动指定」标记，把 seq 之前的聊天记录原样拷过去（`Store::copy_chat_items`，保留 seq）。
+  - 新会话复制原会话的智能体、项目、标题、设置、账号和「手动指定」标记，把 seq 之前的聊天记录原样拷过去（`Store::fork_conversation`，一个事务里建会话并拷贝，保留 seq）。
   - 界面：空闲时每条用户消息下面有「重新编辑」，点了就分叉、打开新会话，把原消息的文字放进输入框。
 - 验证（真实 codex-acp，`crates/helm-core/tests/session.rs` 第 5、6 步）：让 codex 数数，第一段回复出来后插话「最后加上 banana」，回复里有 banana；再发「Reply with exactly: kiwi」，在这条消息处分叉，问新会话出现过哪些水果，回答里有 banana、没有 kiwi。store 的集成测试覆盖了拷贝范围和拷贝后接着编号。
 - 分叉和移交都会先停掉原会话的进程，并等它退出（最多 5 秒），然后才返回新会话。实测不等的话，新会话的第一条消息会卡好几分钟（2026-12-05 真机测试：415 秒和 413 秒）。
-- `shortcut:` 只读 cursor 的 id 和是否可分叉，不读 anchor；如果以后智能体在一个回合里报出别的位置，要改成按 anchor 匹配。旧会话（5.2 之前的记录）没有 cursor，只能在第一条消息处分叉；codex 在 `session/load` 时会重发 cursor，但 replay 期间 recorder 不记，所以补不上。
+- `shortcut:` 只读 cursor 的 id 和是否可分叉，不读 anchor；如果以后智能体在一个回合里报出别的位置，要改成按 anchor 匹配。智能体没给 cursor 的消息（不支持 cursor 的智能体）只能在第一条消息处分叉，其它位置会报错。
+- **已知问题清理（2026-12-05）**：
+  - agent 回复按 `agent_message_chunk.messageId` 分条：codex 每段消息带自己的 id，id 变了就另起一条，插话前后的两段不再粘在一起。
+  - 移交给同一个 agent 时沿用原会话的 `options`（权限模式、推理强度等）；换 agent 不沿用，因为设置 id 是各 agent 自己的。
+  - 「新建会话」菜单里可以选项目，默认是当前打开会话所在的项目，没有就用第一个项目，也可以选「无项目」。
+  - 输入框的设置按钮加了「协作模式」（codex 的 `collaboration_mode`，Default / Plan），计划卡因此能在界面上用起来。
+  - 排队消息存进 `conversation_queues` 表（整条队列一份 JSON），每次改动都写一次；core 重启后会话的队列还在，因为原回合已经没了，恢复后一律处于「等待用户」状态。没有会话时，`chat.queue`/`chat.unqueue` 直接读写库里的队列，`chat.send_queued` 会先启动会话。
+  - 未读改成 core 记录：`conversations.unread`，回合结束时置 1；新方法 `conversation.mark_read` 清零（不改 `updated_at`，列表顺序不变）。客户端打开会话且在前台时调用它。
+  - 分叉时「不需要智能体」的条件从 `seq == 1` 改成「这条之前没有任何记录」，不再依赖编号。
+  - 开发期不兼容旧版本（2026-12-05 起）：`Conversation.account_id` 改成 `Option<AccountId>`；协议里只为读旧数据加的 `#[serde(default)]` 删掉了（`Option` 字段本来缺省就是 `None`，请求里真正可选的参数保留默认值）。
+  - 没修：批准权限后 codex 下一个回合卡 6–9 分钟的现象，没能复现，原因未定。
 - **没测**：计划卡没有自动化测试（要跑一次真实的计划模式回合，耗时长），只有探测确认了数据格式；插话的「不支持时退化为打断」和 `promptRequired` 分支没有测试；界面的「插话」「重新编辑」按钮没有无头测试。

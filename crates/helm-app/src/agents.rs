@@ -2,11 +2,12 @@
 //! installed dimmed (`docs/specs/M2-session.md` §2.9, 2.4e).
 
 use helm_protocol::core::{AgentInfo, ListAgents};
+use helm_protocol::model::{Project, ProjectId};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
-use crate::{Workspace, token};
+use crate::{Route, Workspace, token, ui};
 
 impl Workspace {
     /// Loads the agents and whether each is installed.
@@ -23,9 +24,54 @@ impl Workspace {
     }
 
     /// Opens or closes the agent menu, showing the sidebar it sits in.
+    /// It opens on the project of the open conversation, else the first.
     pub(crate) fn toggle_agent_menu(self) {
         self.sidebar_collapsed.set(false);
+        if !self.agent_menu.get_untracked() {
+            let open = match self.route.get_untracked() {
+                Route::Conversation(id) => {
+                    self.conversations.with_untracked(|all| {
+                        all.iter()
+                            .find(|c| c.id == id)
+                            .map(|c| c.project_id.clone())
+                    })
+                }
+                _ => None,
+            };
+            let first = || {
+                self.projects
+                    .with_untracked(|all| all.first().map(|p| p.id.clone()))
+            };
+            self.new_in.set(open.unwrap_or_else(first));
+        }
         self.agent_menu.update(|open| *open = !*open);
+    }
+
+    /// The projects a new conversation can work in, and none.
+    fn chat_projects(self) -> impl IntoElement {
+        let choice = move |label: String, project: Option<ProjectId>| {
+            let chosen = project.clone();
+            ui::chip(
+                label,
+                move || self.new_in.with(|now| *now == chosen),
+                move || self.new_in.set(project.clone()),
+            )
+        };
+        view()
+            .px(px(8.0))
+            .py(px(4.0))
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(each(
+                move || self.projects.get(),
+                |project: &Project| project.id.clone(),
+                move |project, _| {
+                    let Project { id, name, .. } = project.get_untracked();
+                    choice(name, Some(id))
+                },
+            ))
+            .child(choice(t!("无项目").to_owned(), None))
     }
 
     /// One row per agent; pressing an installed one starts a conversation.
@@ -48,6 +94,10 @@ impl Workspace {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(token("text-muted")),
             )
+            .child(when(
+                move || self.projects.with(|all| !all.is_empty()),
+                move || self.chat_projects(),
+            ))
             .child(each(
                 move || self.agents.get(),
                 |agent: &AgentInfo| agent.id.clone(),
@@ -80,7 +130,10 @@ impl Workspace {
                             .label(t!("新建 %{name} 会话", name = name))
                             .on_press(move || {
                                 self.agent_menu.set(false);
-                                self.new_conversation(id.clone());
+                                self.new_conversation(
+                                    id.clone(),
+                                    self.new_in.get_untracked(),
+                                );
                             })
                     } else {
                         row.label(t!("%{name} 未安装", name = name))

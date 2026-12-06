@@ -341,11 +341,7 @@ impl Sessions {
             return Err(command);
         }
         let (session, commands) = mpsc::unbounded_channel();
-        let recorder = Arc::new(Recorder::new(
-            conversation_id.clone(),
-            self.store.clone(),
-            self.events.clone(),
-        ));
+        let recorder = Arc::new(self.recorder(conversation_id).await);
         let agent = AgentSession::new(
             Arc::clone(self),
             conversation_id.clone(),
@@ -468,7 +464,29 @@ impl Sessions {
         answer.await.map_err(|_closed| Self::session_gone())?
     }
 
-    /// `chat.queue`: the queued messages; none without a session.
+    /// `conversation.mark_read`: a client showed `id`; tells the others.
+    pub(crate) async fn mark_read(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Ack, RpcError> {
+        let read = self.store.set_conversation_unread(id, false).await?;
+        let _ = self.events.send(CoreEvent::ConversationChanged(read));
+        Ok(Ack {})
+    }
+
+    /// A recorder of `conversation_id` holding the queue the store kept.
+    async fn recorder(&self, conversation_id: &ConversationId) -> Recorder {
+        let recorder = Recorder::new(
+            conversation_id.clone(),
+            self.store.clone(),
+            self.events.clone(),
+        );
+        recorder.restore_queue().await;
+        recorder
+    }
+
+    /// `chat.queue`: the queued messages; without a session, those the
+    /// store kept.
     pub(crate) async fn queue(
         self: &Arc<Self>,
         get: GetQueue,
@@ -480,11 +498,8 @@ impl Sessions {
             .await
             .is_err()
         {
-            return Ok(QueueState {
-                conversation_id: get.conversation_id,
-                held: false,
-                items: Vec::new(),
-            });
+            let kept = self.recorder(&get.conversation_id).await;
+            return Ok(kept.queue_state().await);
         }
         answer.await.map_err(|_closed| Self::session_gone())?
     }
@@ -504,7 +519,15 @@ impl Sessions {
             .await
             .is_err()
         {
-            return Err(Self::no_queued(&unqueue.queued_id));
+            // No session: drop it from what the store kept.
+            let kept = self.recorder(&unqueue.conversation_id).await;
+            let id = &unqueue.queued_id;
+            let removed = kept.with_queue(|queue| queue.remove(id)).await;
+            return if removed {
+                Ok(Ack {})
+            } else {
+                Err(Self::no_queued(id))
+            };
         }
         answer.await.map_err(|_closed| Self::session_gone())?
     }
@@ -514,6 +537,7 @@ impl Sessions {
         self: &Arc<Self>,
         send: SendQueued,
     ) -> Result<TurnStarted, RpcError> {
+        self.known(&send.conversation_id).await?;
         // The user going on, as in `send`.
         self.cancel_resume(&send.conversation_id).await;
         self.resumes.settle(&send.conversation_id);
@@ -522,8 +546,9 @@ impl Sessions {
             queued_id: send.queued_id.clone(),
             reply,
         };
+        // A kept queue outlives its session: start one to send it.
         if self
-            .command(&send.conversation_id, false, command)
+            .command(&send.conversation_id, true, command)
             .await
             .is_err()
         {

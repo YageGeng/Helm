@@ -321,6 +321,84 @@ impl Store {
         Ok(named)
     }
 
+    /// Marks whether a conversation has a turn no client showed yet, and
+    /// returns it. Its place in the list stays: `updated_at` is left alone.
+    pub async fn set_conversation_unread(
+        &self,
+        id: &ConversationId,
+        unread: bool,
+    ) -> Result<Conversation, StoreError> {
+        let marked: Option<Conversation> = logged(
+            "marking a conversation read or unread",
+            sqlx::query_as(
+                "UPDATE conversations SET unread = ? WHERE id = ? RETURNING *",
+            )
+            .bind(unread)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await,
+        )?;
+        let Some(marked) = marked else {
+            tracing::warn!("conversation {} not found to mark unread", id);
+            return Err(StoreError::NotFound(format!("conversation {id}")));
+        };
+        tracing::debug!("conversation {} unread: {}", id, unread);
+        Ok(marked)
+    }
+
+    /// The messages a conversation has waiting, as last kept; a row that
+    /// no longer reads as `T` is a decode error.
+    pub async fn conversation_queue<T>(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Option<T>, StoreError>
+    where
+        T: serde::de::DeserializeOwned + Send + Unpin + 'static,
+    {
+        let entries: Option<Json<T>> = logged(
+            "reading a conversation's queue",
+            sqlx::query_scalar(
+                "SELECT entries FROM conversation_queues
+                 WHERE conversation_id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await,
+        )?;
+        Ok(entries.map(|Json(entries)| entries))
+    }
+
+    /// Keeps the messages a conversation has waiting, stored as JSON;
+    /// `None` drops them.
+    pub async fn set_conversation_queue<T>(
+        &self,
+        id: &ConversationId,
+        entries: Option<&T>,
+    ) -> Result<(), StoreError>
+    where
+        T: serde::Serialize + Sync,
+    {
+        let query = match entries {
+            Some(entries) => sqlx::query(
+                "INSERT INTO conversation_queues (conversation_id, entries)
+                 VALUES (?, ?)
+                 ON CONFLICT (conversation_id)
+                 DO UPDATE SET entries = excluded.entries",
+            )
+            .bind(id)
+            .bind(Json(entries)),
+            None => sqlx::query(
+                "DELETE FROM conversation_queues WHERE conversation_id = ?",
+            )
+            .bind(id),
+        };
+        logged(
+            "keeping a conversation's queue",
+            query.execute(&self.pool).await,
+        )?;
+        Ok(())
+    }
+
     /// Records where a conversation's agent works: its worktree (`None`
     /// once removed) and branch.
     pub async fn set_conversation_worktree(

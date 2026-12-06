@@ -6,7 +6,8 @@ use helm_client::{CoreClient, CoreClientError};
 use helm_core::{CoreError, CoreServer};
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, ListConversations, ListProjects, RpcError,
+    ClientKind, CoreEndpoint, GetQueue, ListConversations, ListProjects,
+    MarkRead, RpcError, Unqueue,
 };
 use helm_protocol::model::{ConversationKind, NewConversation, NewProject};
 use helm_store::Store;
@@ -267,7 +268,7 @@ async fn accounts_are_added_renamed_assigned_and_deleted() {
         })
         .await
         .unwrap();
-    assert_eq!(assigned.account_id, Some(account.id.0.clone()));
+    assert_eq!(assigned.account_id, Some(account.id.clone()));
     assert!(assigned.account_pinned, "a chosen account is not moved off");
     // Nothing waits to go on, so cancelling does nothing.
     client
@@ -314,5 +315,84 @@ async fn accounts_are_added_renamed_assigned_and_deleted() {
         .find(|c| c.id == codex.id)
         .unwrap();
     assert_eq!(freed.account_id, None);
+    core.stop().await;
+}
+
+/// A queue and an unread mark kept in the store are served without any
+/// agent: as after a core restart, before the session starts again.
+#[tokio::test]
+async fn a_kept_queue_and_unread_mark_need_no_session() {
+    let core = TestCore::start("kept").await;
+    let (client, _notifications) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let chat = client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    let store = Store::open(&core.paths.database()).await.unwrap();
+    let kept = serde_json::json!({ "entries": [{
+        "id": "q1",
+        "message": { "text": "later", "images": [] },
+        "urgent": false,
+    }] });
+    store
+        .set_conversation_queue(&chat.id, Some(&kept))
+        .await
+        .unwrap();
+    store.set_conversation_unread(&chat.id, true).await.unwrap();
+
+    let get = || GetQueue {
+        conversation_id: chat.id.clone(),
+    };
+    let queue = client.call(get()).await.unwrap();
+    assert!(queue.held, "its turn died: it waits for the user");
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(queue.items[0].text, "later");
+    client
+        .call(Unqueue {
+            conversation_id: chat.id.clone(),
+            queued_id: "q1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(client.call(get()).await.unwrap().items.is_empty());
+    assert_eq!(
+        store
+            .conversation_queue::<serde_json::Value>(&chat.id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A queue that no longer reads is dropped, not kept forever.
+    let unreadable = serde_json::json!({ "entries": "not a list" });
+    store
+        .set_conversation_queue(&chat.id, Some(&unreadable))
+        .await
+        .unwrap();
+    assert!(client.call(get()).await.unwrap().items.is_empty());
+    assert_eq!(
+        store
+            .conversation_queue::<serde_json::Value>(&chat.id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    client
+        .call(MarkRead {
+            conversation_id: chat.id.clone(),
+        })
+        .await
+        .unwrap();
+    let read = store.conversation(&chat.id).await.unwrap().unwrap();
+    assert!(!read.unread);
     core.stop().await;
 }
