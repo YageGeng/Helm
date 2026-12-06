@@ -254,3 +254,24 @@ pub(crate) fn chip(
             }
         }))
 }
+
+/// A bordered card with a small heading over `body` (Antumi `.panel`).
+pub(crate) fn card_section(
+    heading: impl IntoReactive<SharedString>,
+    body: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .p(px(14.0))
+        .gap(px(10.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(token("surface"))
+        .child(
+            text(heading)
+                .text_size(px(SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(token("text-muted")),
+        )
+        .child(body)
+}

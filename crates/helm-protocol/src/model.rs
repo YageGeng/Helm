@@ -2,38 +2,10 @@
 //! sends to clients, defined once. The `sqlx` feature adds the row
 //! derives; clients build without it.
 
-use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
-
-/// Declares a string id stored as TEXT and sent as a JSON string.
-macro_rules! string_id {
-    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
-        $(#[$doc])*
-        #[derive(
-            Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord,
-            Serialize, Deserialize,
-        )]
-        #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(transparent))]
-        #[serde(transparent)]
-        pub struct $name(pub String);
-
-        impl $name {
-            /// A new random id.
-            pub fn random() -> Self {
-                Self(uuid::Uuid::new_v4().to_string())
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-    )*};
-}
 
 string_id! {
     /// Identifier of a project.
@@ -616,6 +588,77 @@ pub struct TurnUsage {
     pub cost_micros: Option<i64>,
     /// Unix milliseconds.
     pub at: i64,
+}
+
+/// Token use summed over turns (`docs/specs/M5-overview-schedules.md`
+/// §2.1).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TypedBuilder,
+)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct UsageTotals {
+    pub turns: i64,
+    /// Input tokens, cached ones included.
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    /// The cost of the turns that reported one, in millionths of the
+    /// agent's currency; `None` when none did.
+    #[builder(default)]
+    pub cost_micros: Option<i64>,
+    /// How many of the turns reported a cost.
+    pub priced_turns: i64,
+}
+
+impl UsageTotals {
+    /// Input and output tokens together.
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens + self.output_tokens
+    }
+}
+
+/// One local day's token use, `day` as `YYYY-MM-DD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct DayUsage {
+    pub day: String,
+    #[serde(flatten)]
+    #[cfg_attr(feature = "sqlx", sqlx(flatten))]
+    pub totals: UsageTotals,
+}
+
+/// One agent's model's token use; `model` is `None` when the agent
+/// named none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct ModelUsage {
+    pub agent_id: String,
+    pub model: Option<String>,
+    #[serde(flatten)]
+    #[cfg_attr(feature = "sqlx", sqlx(flatten))]
+    pub totals: UsageTotals,
+}
+
+/// One account's token use; `account_id` is `None` for the agent's
+/// default login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct AccountUsage {
+    pub agent_id: String,
+    pub account_id: Option<AccountId>,
+    #[serde(flatten)]
+    #[cfg_attr(feature = "sqlx", sqlx(flatten))]
+    pub totals: UsageTotals,
+}
+
+/// Token use of the last days: in all, per day (every day, oldest
+/// first), per model and per account (most tokens first).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub totals: UsageTotals,
+    pub days: Vec<DayUsage>,
+    pub models: Vec<ModelUsage>,
+    pub accounts: Vec<AccountUsage>,
 }
 
 /// One sign-in of an agent, kept in its own configuration directory

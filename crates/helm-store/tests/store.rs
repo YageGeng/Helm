@@ -598,3 +598,201 @@ async fn unread_and_queue_are_kept_without_reordering() {
         None
     );
 }
+
+#[tokio::test]
+async fn usage_is_summed_per_local_day_model_and_account() {
+    let (store, _) = open("usage-summary").await;
+    let chat = |agent: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .create_conversation(
+                    NewConversation::builder()
+                        .kind(ConversationKind::Chat)
+                        .agent_id(agent)
+                        .build(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let (codex, claude) = (chat("codex-acp").await, chat("claude-acp").await);
+    let day = 24 * 60 * 60 * 1000;
+    let now = helm_store::now_ms();
+    let turns = [
+        (&codex, "gpt", 100, None, now),
+        (&codex, "gpt", 100, None, now),
+        (&claude, "sonnet", 10, Some(500), now),
+        (&codex, "gpt", 100, None, now - 2 * day),
+        // Out of a week's range.
+        (&codex, "gpt", 100, None, now - 40 * day),
+    ];
+    for (chat, model, tokens, cost, at) in turns {
+        store
+            .record_usage(
+                &helm_protocol::model::TurnUsage::builder()
+                    .conversation_id(chat.id.clone())
+                    .model(Some(model.to_owned()))
+                    .input_tokens(tokens)
+                    .output_tokens(1)
+                    .cached_tokens(tokens / 2)
+                    .cost_micros(cost)
+                    .at(at)
+                    .build(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let week = store.usage_summary(7, None).await.unwrap();
+    assert_eq!(week.totals.turns, 4);
+    assert_eq!(week.totals.input_tokens, 310);
+    assert_eq!(week.totals.cost_micros, Some(500));
+    assert_eq!(week.totals.priced_turns, 1, "codex reports no cost");
+    let per_day: Vec<i64> = week.days.iter().map(|d| d.totals.turns).collect();
+    assert_eq!(per_day, [0, 0, 0, 0, 1, 0, 3], "every day, empty ones too");
+    let models: Vec<_> = week
+        .models
+        .iter()
+        .map(|m| (m.agent_id.as_str(), m.model.as_deref(), m.totals.turns))
+        .collect();
+    assert_eq!(
+        models,
+        [
+            ("codex-acp", Some("gpt"), 3),
+            ("claude-acp", Some("sonnet"), 1)
+        ]
+    );
+    assert_eq!(week.accounts.len(), 2);
+    assert!(week.accounts.iter().all(|a| a.account_id.is_none()));
+
+    let claude_only = store.usage_summary(7, Some("claude-acp")).await.unwrap();
+    assert_eq!(claude_only.totals.turns, 1);
+    let today = store.usage_summary(1, None).await.unwrap();
+    assert_eq!(today.days.len(), 1);
+    assert_eq!(today.totals.turns, 3);
+    let empty = store.usage_summary(7, Some("gemini")).await.unwrap();
+    assert_eq!(empty.totals.cost_micros, None);
+    assert_eq!(empty.days.len(), 7);
+}
+
+#[tokio::test]
+async fn schedules_are_claimed_once_and_keep_their_latest_run() {
+    use helm_protocol::schedule::{
+        RunStatus, Schedule, ScheduleRun, ScheduleSpec, ScheduleTarget,
+    };
+
+    let (store, _) = open("schedules").await;
+    let schedule = |next: Option<i64>| {
+        Schedule::builder()
+            .title("morning".to_owned())
+            .spec(ScheduleSpec::Hourly { every: 1 })
+            .target(ScheduleTarget::NewChat {
+                agent_id: "codex-acp".into(),
+                project_id: None,
+                text: "hi".into(),
+                options: json!({}),
+            })
+            .next_run_at(next)
+            .created_at(1)
+            .updated_at(1)
+            .build()
+    };
+    let due = store.insert_schedule(&schedule(Some(100))).await.unwrap();
+    let later = store.insert_schedule(&schedule(Some(500))).await.unwrap();
+    let mut paused = schedule(Some(50));
+    paused.enabled = false;
+    store.insert_schedule(&paused).await.unwrap();
+
+    assert_eq!(store.next_schedule_run().await.unwrap(), Some(100));
+    let ids = |list: Vec<Schedule>| {
+        list.into_iter().map(|s| s.id).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(store.due_schedules(200).await.unwrap()),
+        std::slice::from_ref(&due.id)
+    );
+
+    // The first claim wins; a stale one finds the run moved.
+    let claimed = store.claim_schedule(&due.id, Some(100), Some(3700)).await;
+    assert_eq!(claimed.unwrap().unwrap().next_run_at, Some(3700));
+    assert!(
+        store
+            .claim_schedule(&due.id, Some(100), Some(3700))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.due_schedules(200).await.unwrap().is_empty());
+
+    for (started_at, status) in [
+        (10, RunStatus::Failed),
+        (20, RunStatus::Started),
+        (20, RunStatus::Skipped),
+    ] {
+        let run = ScheduleRun::builder()
+            .schedule_id(due.id.clone())
+            .due_at(started_at)
+            .started_at(started_at)
+            .status(status)
+            .build();
+        store.record_schedule_run(&run).await.unwrap();
+    }
+    let listed = store.list_schedules().await.unwrap();
+    let last = |id| {
+        listed
+            .iter()
+            .find(|s| &s.id == id)
+            .unwrap()
+            .last_run
+            .clone()
+    };
+    assert_eq!(
+        last(&due.id).unwrap().status,
+        RunStatus::Skipped,
+        "latest of a tie"
+    );
+    assert_eq!(last(&later.id), None);
+
+    let page = store.schedule_runs(&due.id, i64::MAX, 2).await.unwrap();
+    assert_eq!(
+        page.iter().map(|r| r.status).collect::<Vec<_>>(),
+        [RunStatus::Skipped, RunStatus::Started]
+    );
+    let rest = store.schedule_runs(&due.id, 20, 10).await.unwrap();
+    assert_eq!(
+        rest.iter().map(|r| r.status).collect::<Vec<_>>(),
+        [RunStatus::Failed]
+    );
+
+    assert!(store.mark_schedule_runs_seen(&due.id).await.unwrap());
+    assert!(
+        !store.mark_schedule_runs_seen(&due.id).await.unwrap(),
+        "nothing left unseen"
+    );
+    let seen = store.existing_schedule(&due.id).await.unwrap();
+    assert!(seen.last_run.as_ref().unwrap().seen);
+
+    // A save from a stale read does not undo the claim above.
+    let mut stale = seen.clone();
+    stale.title = "renamed".into();
+    assert!(
+        store
+            .save_schedule(&stale, Some(100))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let saved = store.save_schedule(&stale, Some(3700)).await.unwrap();
+    assert_eq!(saved.unwrap().title, "renamed");
+
+    assert!(store.delete_schedule(&due.id).await.unwrap());
+    assert!(
+        store
+            .schedule_runs(&due.id, i64::MAX, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!store.delete_schedule(&due.id).await.unwrap());
+}

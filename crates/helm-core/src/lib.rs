@@ -6,6 +6,7 @@ mod accounts;
 mod files;
 mod git;
 mod quotas;
+mod scheduler;
 mod session;
 mod tasks;
 mod terminals;
@@ -31,7 +32,12 @@ use helm_protocol::core::{
     ReopenTask, ResizeTerminal, RespondPermission, RpcError, RpcNotification,
     RpcOutcome, RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
     SetConversationAccount, StartTask, SubmitTask, SystemHello,
-    SystemHelloResult, Unqueue, UpdateTask, WriteFile, WriteTerminal,
+    SystemHelloResult, Unqueue, UpdateTask, UsageQuery, WriteFile,
+    WriteTerminal,
+};
+use helm_protocol::core::{
+    DeleteSchedule, ListScheduleRuns, ListSchedules, MarkScheduleSeen,
+    NewSchedule, RunSchedule, UpdateSchedule,
 };
 use helm_protocol::model::{NewConversation, NewProject, NewTask};
 use helm_store::Store;
@@ -205,6 +211,12 @@ impl CoreServer {
         let terminals =
             terminals::Terminals::new(Arc::clone(&sessions), events.clone());
         let poller = quotas.poll();
+        let scheduler = Arc::new(scheduler::Scheduler::new(
+            store.clone(),
+            events.clone(),
+            Arc::clone(&sessions),
+        ));
+        let schedules = Arc::clone(&scheduler).start();
         let accounts = Arc::new(accounts::Accounts::new(
             self.paths.clone(),
             store.clone(),
@@ -219,6 +231,7 @@ impl CoreServer {
             quotas,
             tasks,
             terminals,
+            scheduler,
             events,
             version: self.version,
         });
@@ -244,6 +257,7 @@ impl CoreServer {
         }
         tracing::info!("core shutting down");
         poller.abort();
+        schedules.abort();
         service.sessions.shutdown().await;
         if let Err(error) = std::fs::remove_file(&self.endpoint_file) {
             tracing::warn!(
@@ -288,6 +302,7 @@ struct CoreService {
     quotas: Arc<quotas::Quotas>,
     tasks: tasks::Tasks,
     terminals: terminals::Terminals,
+    scheduler: Arc<scheduler::Scheduler>,
     /// What every connection forwards to its client.
     events: broadcast::Sender<CoreEvent>,
     version: String,
@@ -661,6 +676,62 @@ impl CoreService {
             Handoff::NAME => {
                 self.handle(params, async |service, handoff: Handoff| {
                     service.sessions.handoff(handoff).await
+                })
+                .await
+            }
+            UsageQuery::NAME => {
+                self.handle(params, async |service, query: UsageQuery| {
+                    if !(1..=90).contains(&query.days) {
+                        tracing::warn!("usage asked for {} days", query.days);
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "days must be 1 to 90",
+                        ));
+                    }
+                    let agent = query.agent_id.as_deref();
+                    Ok(service.store.usage_summary(query.days, agent).await?)
+                })
+                .await
+            }
+            ListSchedules::NAME => {
+                self.handle(params, async |service, _: ListSchedules| {
+                    Ok(service.store.list_schedules().await?)
+                })
+                .await
+            }
+            NewSchedule::NAME => {
+                self.handle(params, async |service, new: NewSchedule| {
+                    service.scheduler.create(new).await
+                })
+                .await
+            }
+            UpdateSchedule::NAME => {
+                self.handle(params, async |service, update: UpdateSchedule| {
+                    service.scheduler.update(update).await
+                })
+                .await
+            }
+            DeleteSchedule::NAME => {
+                self.handle(params, async |service, delete: DeleteSchedule| {
+                    service.scheduler.delete(delete.id).await.map(|()| Ack {})
+                })
+                .await
+            }
+            RunSchedule::NAME => {
+                self.handle(params, async |service, run: RunSchedule| {
+                    service.scheduler.run_now(run.id).await
+                })
+                .await
+            }
+            ListScheduleRuns::NAME => {
+                self.handle(params, async |service, list: ListScheduleRuns| {
+                    service.scheduler.runs(list).await
+                })
+                .await
+            }
+            MarkScheduleSeen::NAME => {
+                self.handle(params, async |service, seen: MarkScheduleSeen| {
+                    service.scheduler.mark_seen(seen.id).await.map(|()| Ack {})
                 })
                 .await
             }

@@ -25,11 +25,6 @@ use crate::session::Sessions;
 const PLAN_ENDING: &str = "请先阅读相关代码，有不清楚的地方先问我，然后给出实现计划；我确认之后再开始修改代码。";
 const DIRECT_ENDING: &str = "请先阅读相关代码，按任务要求直接开始实现，不需要另行等待计划确认；操作权限按当前模式处理。做完后运行相关检查和测试，说明结果。";
 
-/// A refusal the user reads.
-fn refused(message: impl Into<String>) -> RpcError {
-    RpcError::new(RpcError::INVALID_PARAMS, message)
-}
-
 /// Whether making `id` depend on `depends_on` closes a loop through the
 /// dependencies the other tasks already have.
 fn closes_cycle(
@@ -109,13 +104,15 @@ impl Tasks {
         if let Some(unknown) =
             depends_on.iter().find(|dep| !existing.contains_key(dep))
         {
-            return Err(refused(format!("依赖的任务 {unknown} 不存在")));
+            return Err(RpcError::refused(format!(
+                "依赖的任务 {unknown} 不存在"
+            )));
         }
         if let Some(id) = id
             && closes_cycle(id, depends_on, &existing)
         {
             tracing::info!("refused a dependency loop through task {}", id);
-            return Err(refused("任务依赖不能成环"));
+            return Err(RpcError::refused("任务依赖不能成环"));
         }
         Ok(())
     }
@@ -123,7 +120,7 @@ impl Tasks {
     /// `task.create`.
     pub(crate) async fn create(&self, new: NewTask) -> Result<Task, RpcError> {
         if new.title.trim().is_empty() {
-            return Err(refused("任务需要标题"));
+            return Err(RpcError::refused("任务需要标题"));
         }
         self.check_dependencies(None, &new.depends_on).await?;
         let task = self.store.create_task(new).await?;
@@ -140,11 +137,11 @@ impl Tasks {
             .as_deref()
             .is_some_and(|title| title.trim().is_empty())
         {
-            return Err(refused("任务需要标题"));
+            return Err(RpcError::refused("任务需要标题"));
         }
         let task = self.store.existing_task(&update.id).await?;
         if update.agent_id.is_some() && task.status != TaskStatus::Pending {
-            return Err(refused("任务开始后不能更换 agent"));
+            return Err(RpcError::refused("任务开始后不能更换 agent"));
         }
         if let Some(depends_on) = &update.depends_on {
             self.check_dependencies(Some(&task.id), depends_on).await?;
@@ -158,7 +155,7 @@ impl Tasks {
         // A dependent could never start once its dependency is gone.
         if self.store.task_has_dependents(&id).await? {
             tracing::info!("refused deleting task {}: others depend on it", id);
-            return Err(refused("有其他任务依赖这个任务，不能删除"));
+            return Err(RpcError::refused("有其他任务依赖这个任务，不能删除"));
         }
         self.store.delete_task(&id).await?;
         let _ = self.events.send(CoreEvent::TaskDeleted(TaskRef { id }));
@@ -184,7 +181,7 @@ impl Tasks {
                 task.status,
                 status
             );
-            return Err(refused("当前状态不能这样移动"));
+            return Err(RpcError::refused("当前状态不能这样移动"));
         }
         let task = self.store.set_task_status(&id, status).await?;
         self.stop_agent(&task).await;
@@ -214,10 +211,10 @@ impl Tasks {
     pub(crate) async fn submit(&self, id: TaskId) -> Result<Task, RpcError> {
         let task = self.store.existing_task(&id).await?;
         if task.status != TaskStatus::Running {
-            return Err(refused("只有执行中的任务可以提交验收"));
+            return Err(RpcError::refused("只有执行中的任务可以提交验收"));
         }
         if self.busy(&task).await? {
-            return Err(refused("agent 还在工作，回合结束后再提交"));
+            return Err(RpcError::refused("agent 还在工作，回合结束后再提交"));
         }
         let task = self.store.set_task_status(&id, TaskStatus::Review).await?;
         Ok(self.changed(task))
@@ -227,7 +224,7 @@ impl Tasks {
     pub(crate) async fn cancel(&self, id: TaskId) -> Result<Task, RpcError> {
         let task = self.store.existing_task(&id).await?;
         if matches!(task.status, TaskStatus::Done | TaskStatus::Abandoned) {
-            return Err(refused("已完成或已取消的任务不能取消"));
+            return Err(RpcError::refused("已完成或已取消的任务不能取消"));
         }
         if let Some(conversation_id) = task.conversation_id.clone() {
             self.sessions.cancel(CancelTurn { conversation_id }).await?;
@@ -265,7 +262,7 @@ impl Tasks {
     pub(crate) async fn reopen(&self, id: TaskId) -> Result<Task, RpcError> {
         let task = self.store.existing_task(&id).await?;
         if !matches!(task.status, TaskStatus::Done | TaskStatus::Abandoned) {
-            return Err(refused("只有已完成或已取消的任务可以重开"));
+            return Err(RpcError::refused("只有已完成或已取消的任务可以重开"));
         }
         let status = if self.worktree(&task).await?.is_some() {
             TaskStatus::Review
@@ -284,7 +281,7 @@ impl Tasks {
     ) -> Result<Task, RpcError> {
         let task = self.store.existing_task(&id).await?;
         if task.status != TaskStatus::Pending {
-            return Err(refused("只有未执行的任务可以开始"));
+            return Err(RpcError::refused("只有未执行的任务可以开始"));
         }
         let project =
             self.store.project(&task.project_id).await?.ok_or_else(|| {
@@ -300,7 +297,7 @@ impl Tasks {
                 .await?
                 .is_some_and(|dep| dep.status == TaskStatus::Done);
             if !done {
-                return Err(refused("依赖的任务还没完成"));
+                return Err(RpcError::refused("依赖的任务还没完成"));
             }
         }
 
@@ -311,7 +308,7 @@ impl Tasks {
         );
         let repo_path = project.path.clone();
         if !blocking(move || Ok(Repo::new(&repo_path).is_repo())).await? {
-            return Err(refused("项目不是 git 仓库"));
+            return Err(RpcError::refused("项目不是 git 仓库"));
         }
         let repo_path = project.path.clone();
         let (worktree, branch) = (plan.path.clone(), plan.branch.clone());
@@ -413,7 +410,7 @@ impl Tasks {
         task: &Task,
     ) -> Result<(PathBuf, String, Option<String>), RpcError> {
         let Some(start) = task.start_commit.clone() else {
-            return Err(refused("任务还没开始，没有改动"));
+            return Err(RpcError::refused("任务还没开始，没有改动"));
         };
         let (folder, to) = match self.worktree(task).await? {
             Some((worktree, _)) => (worktree, None),
@@ -428,7 +425,7 @@ impl Tasks {
                     None => None,
                 };
                 let Some(branch) = branch else {
-                    return Err(refused("任务的分支不存在"));
+                    return Err(RpcError::refused("任务的分支不存在"));
                 };
                 let project =
                     self.store.project(&task.project_id).await?.ok_or_else(
@@ -521,7 +518,7 @@ impl Tasks {
                 task.project_id
             }
             (None, Some(project_id)) => project_id.clone(),
-            (None, None) => return Err(refused("没有工作目录")),
+            (None, None) => return Err(RpcError::refused("没有工作目录")),
         };
         let project =
             self.store.project(&project_id).await?.ok_or_else(|| {
@@ -564,7 +561,7 @@ impl Tasks {
         .map_err(|error| {
             RpcError::new(RpcError::INTERNAL_ERROR, error.to_string())
         })?
-        .map_err(refused)?;
+        .map_err(RpcError::refused)?;
         Ok(FileText { path, text })
     }
 
@@ -583,7 +580,7 @@ impl Tasks {
         .map_err(|error| {
             RpcError::new(RpcError::INTERNAL_ERROR, error.to_string())
         })?
-        .map_err(refused)
+        .map_err(RpcError::refused)
     }
 
     /// `git.status`.
@@ -602,7 +599,7 @@ impl Tasks {
         message: String,
     ) -> Result<GitCommitted, RpcError> {
         if message.trim().is_empty() {
-            return Err(refused("提交信息不能为空"));
+            return Err(RpcError::refused("提交信息不能为空"));
         }
         let root = self.work_dir(dir).await?;
         let commit =
@@ -616,14 +613,16 @@ impl Tasks {
     pub(crate) async fn clean(&self, id: TaskId) -> Result<Task, RpcError> {
         let task = self.store.existing_task(&id).await?;
         if !matches!(task.status, TaskStatus::Done | TaskStatus::Abandoned) {
-            return Err(refused("只有已完成或已取消的任务可以清理 worktree"));
+            return Err(RpcError::refused(
+                "只有已完成或已取消的任务可以清理 worktree",
+            ));
         }
         if self.busy(&task).await? {
-            return Err(refused("agent 还在工作，不能清理"));
+            return Err(RpcError::refused("agent 还在工作，不能清理"));
         }
         self.stop_agent(&task).await;
         let Some((worktree, branch)) = self.worktree(&task).await? else {
-            return Err(refused("这个任务没有 worktree"));
+            return Err(RpcError::refused("这个任务没有 worktree"));
         };
         let project =
             self.store.project(&task.project_id).await?.ok_or_else(|| {
@@ -637,7 +636,7 @@ impl Tasks {
             .await?;
         if let Some(risk) = risk {
             tracing::info!("kept the worktree of task {}: {}", id, risk);
-            return Err(refused(risk));
+            return Err(RpcError::refused(risk));
         }
         let path = worktree.clone();
         blocking(move || {

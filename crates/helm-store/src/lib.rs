@@ -6,6 +6,7 @@ mod account;
 mod chat_item;
 mod conversation;
 mod project;
+mod schedule;
 mod task;
 mod usage;
 

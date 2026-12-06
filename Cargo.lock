@@ -2092,6 +2092,7 @@ dependencies = [
  "helm-protocol",
  "helm-store",
  "helm-terminal",
+ "jiff 1.1.0",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
@@ -2133,6 +2134,7 @@ dependencies = [
  "helm-protocol",
  "helm-store",
  "hex",
+ "jiff 1.1.0",
  "reqwest",
  "rustix",
  "serde",
@@ -2180,6 +2182,7 @@ dependencies = [
 name = "helm-protocol"
 version = "0.1.0"
 dependencies = [
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "sqlx",

@@ -396,3 +396,223 @@ async fn a_kept_queue_and_unread_mark_need_no_session() {
     assert!(!read.unread);
     core.stop().await;
 }
+
+#[tokio::test]
+async fn schedules_are_checked_run_skipped_and_run_when_due() {
+    use helm_protocol::core::{
+        DeleteSchedule, ListScheduleRuns, ListSchedules, MarkScheduleSeen,
+        NewSchedule, RunSchedule, UpdateSchedule,
+    };
+    use helm_protocol::model::ConversationStatus;
+    use helm_protocol::schedule::{RunStatus, ScheduleSpec, ScheduleTarget};
+
+    let core = TestCore::start("schedules").await;
+    let (client, _notifications) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let store = Store::open(&core.paths.database()).await.unwrap();
+    let new_chat = |agent: &str| ScheduleTarget::NewChat {
+        agent_id: agent.into(),
+        project_id: None,
+        text: "Daily report\nwith details".into(),
+        options: serde_json::json!({}),
+    };
+    let schedule = |spec, target| NewSchedule {
+        title: String::new(),
+        spec,
+        target,
+    };
+    let chat = client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    let message = ScheduleTarget::Message {
+        conversation_id: chat.id.clone(),
+        text: "later".into(),
+    };
+    let now = helm_store::now_ms();
+
+    // Refused: what cannot run.
+    for (spec, target) in [
+        (ScheduleSpec::Manual, new_chat("no-such-agent")),
+        (ScheduleSpec::Hourly { every: 5 }, new_chat("codex-acp")),
+        (ScheduleSpec::Manual, message.clone()),
+        (
+            ScheduleSpec::Once {
+                at: now - 3_600_000,
+            },
+            message.clone(),
+        ),
+    ] {
+        let refused = client.call(schedule(spec.clone(), target)).await;
+        assert!(refused.is_err(), "{spec:?} is refused");
+    }
+
+    // Manual: the title is the text's first line, and nothing is planned.
+    let manual = client
+        .call(schedule(ScheduleSpec::Manual, new_chat("codex-acp")))
+        .await
+        .unwrap();
+    assert_eq!(manual.title, "Daily report");
+    assert_eq!(manual.next_run_at, None);
+
+    // Run now opens a chat; no daemon runs here, so its agent cannot
+    // start and the run fails, the chat kept.
+    let run = client
+        .call(RunSchedule {
+            id: manual.id.clone(),
+        })
+        .await
+        .unwrap();
+    let opened = run.conversation_id.clone().expect("a chat was opened");
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.error.is_some());
+    let opened_chat = store.conversation(&opened).await.unwrap().unwrap();
+    assert_eq!(opened_chat.title, "Daily report");
+
+    // While that chat is busy, the next run is skipped.
+    store
+        .set_conversation_status(&opened, ConversationStatus::Running)
+        .await
+        .unwrap();
+    let skipped = client
+        .call(RunSchedule {
+            id: manual.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(skipped.status, RunStatus::Skipped);
+    assert_eq!(skipped.conversation_id, Some(opened));
+
+    let history = client
+        .call(ListScheduleRuns {
+            id: manual.id.clone(),
+            before: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.iter().map(|run| run.status).collect::<Vec<_>>(),
+        [RunStatus::Skipped, RunStatus::Failed]
+    );
+    client
+        .call(MarkScheduleSeen {
+            id: manual.id.clone(),
+        })
+        .await
+        .unwrap();
+    let listed = client.call(ListSchedules {}).await.unwrap();
+    assert!(listed[0].last_run.as_ref().unwrap().seen);
+
+    // A Once comes due by itself, runs once and plans nothing more.
+    let once = client
+        .call(schedule(
+            ScheduleSpec::Once {
+                at: helm_store::now_ms() + 500,
+            },
+            message,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(once.title, "later");
+    let ran = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let held = store.existing_schedule(&once.id).await.unwrap();
+            if held.last_run.is_some() {
+                return held;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the Once ran within 10 seconds");
+    assert_eq!(ran.next_run_at, None);
+    let run = ran.last_run.unwrap();
+    assert!(
+        run.started_at >= run.due_at && run.due_at == once.next_run_at.unwrap()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let runs = store.schedule_runs(&once.id, i64::MAX, 10).await.unwrap();
+    assert_eq!(runs.len(), 1, "a due run happens once");
+
+    // A run one-off paused and resumed stays done, and a new title alone
+    // (the editor sends its unchanged spec along) is taken; empty, the
+    // title is the text's first line again.
+    for enabled in [false, true] {
+        let toggled = client
+            .call(
+                UpdateSchedule::builder()
+                    .id(once.id.clone())
+                    .enabled(enabled)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggled.next_run_at, None, "enabled {enabled}");
+    }
+    let renamed = client
+        .call(
+            UpdateSchedule::builder()
+                .id(once.id.clone())
+                .title(String::new())
+                .spec(ran.spec.clone())
+                .build(),
+        )
+        .await
+        .expect("a past one-off can be renamed");
+    assert_eq!(renamed.title, "later");
+    assert_eq!(renamed.next_run_at, None);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let runs = store.schedule_runs(&once.id, i64::MAX, 10).await.unwrap();
+    assert_eq!(runs.len(), 1, "resuming did not run it again");
+
+    // Pausing drops the plan; a new spec on a paused one keeps none.
+    let daily = client
+        .call(schedule(
+            ScheduleSpec::Hourly { every: 1 },
+            new_chat("codex-acp"),
+        ))
+        .await
+        .unwrap();
+    assert!(daily.next_run_at.unwrap() > helm_store::now_ms());
+    let paused = client
+        .call(
+            UpdateSchedule::builder()
+                .id(daily.id.clone())
+                .enabled(false)
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused.next_run_at, None);
+    let resumed = client
+        .call(
+            UpdateSchedule::builder()
+                .id(daily.id.clone())
+                .enabled(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.next_run_at, daily.next_run_at);
+
+    client
+        .call(DeleteSchedule {
+            id: daily.id.clone(),
+        })
+        .await
+        .unwrap();
+    client
+        .call(DeleteSchedule { id: daily.id })
+        .await
+        .unwrap_err();
+    assert_eq!(client.call(ListSchedules {}).await.unwrap().len(), 2);
+    core.stop().await;
+}

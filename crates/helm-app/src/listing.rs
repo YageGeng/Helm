@@ -123,7 +123,7 @@ impl Workspace {
 
     /// Clears `id`'s unread mark here at once, and at the core so other
     /// clients and the next start see it read.
-    fn mark_read(self, id: ConversationId) {
+    pub(crate) fn mark_read(self, id: ConversationId) {
         self.conversations.update(|all| {
             if let Some(shown) = all.iter_mut().find(|c| c.id == id) {
                 shown.unread = false;

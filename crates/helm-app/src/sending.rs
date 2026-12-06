@@ -236,22 +236,100 @@ impl ChatPane {
                             .px(px(8.0))
                             .py(px(2.0)),
                     )
-                    .child(small_button("中断", move || {
+                    .child(when(
+                        move || self.running(),
+                        move || {
+                            view()
+                                .child(small_button("中断", move || {
+                                    close();
+                                    self.cancel_turn();
+                                }))
+                                .child(small_button("插话", move || {
+                                    close();
+                                    self.send_draft(Delivery::Steer);
+                                }))
+                                .child(small_button(
+                                    "回合结束后发送",
+                                    move || {
+                                        close();
+                                        self.send_draft(Delivery::AfterTurn);
+                                    },
+                                ))
+                                .child(small_button(
+                                    "打断并发送",
+                                    move || {
+                                        close();
+                                        self.send_draft(Delivery::Interrupt);
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(small_button("预约发送…", move || {
                         close();
-                        self.cancel_turn();
-                    }))
-                    .child(small_button("插话", move || {
-                        close();
-                        self.send_draft(Delivery::Steer);
-                    }))
-                    .child(small_button("回合结束后发送", move || {
-                        close();
-                        self.send_draft(Delivery::AfterTurn);
-                    }))
-                    .child(small_button("打断并发送", move || {
-                        close();
-                        self.send_draft(Delivery::Interrupt);
+                        self.schedule_draft();
                     })),
+            )
+    }
+
+    /// Whether messages to the open chat wait in schedules.
+    pub(crate) fn has_scheduled(self) -> bool {
+        self.open_id()
+            .is_some_and(|id| !self.workspace.scheduled_for(&id).is_empty())
+    }
+
+    /// 「已预约 N 条 · 明天 09:00」 over the composer; pressing it opens the
+    /// schedules page at the soonest.
+    pub(crate) fn scheduled_line(self) -> impl IntoElement {
+        let waiting = move || {
+            self.open_id()
+                .map(|id| self.workspace.scheduled_for(&id))
+                .unwrap_or_default()
+        };
+        let said = move || {
+            let waiting = waiting();
+            let soonest = waiting
+                .first()
+                .and_then(|s| s.next_run_at)
+                .unwrap_or_default();
+            t!(
+                "已预约 %{n} 条 · %{at}",
+                n = waiting.len(),
+                at = crate::routines::When(soonest, self.workspace.now.get())
+            )
+        };
+        view()
+            .w_full()
+            .max_w(px(PAGE_READING))
+            .self_center()
+            .px(px(16.0))
+            .pb(px(6.0))
+            .child(
+                view()
+                    .self_start()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .h(px(26.0))
+                    .rounded(px(999.0))
+                    .bg(token("fill-2"))
+                    .hover(|s| s.opacity(0.8))
+                    .label(move || SharedString::from(said()))
+                    .on_press(move || {
+                        if let Some(first) = waiting().into_iter().next() {
+                            self.workspace.open_schedule(first.id);
+                        }
+                    })
+                    .child(
+                        view()
+                            .text_color(token("text-muted"))
+                            .child(Icon::Clock),
+                    )
+                    .child(
+                        text(said)
+                            .text_size(px(SMALL))
+                            .text_color(token("text-muted")),
+                    ),
             )
     }
 }

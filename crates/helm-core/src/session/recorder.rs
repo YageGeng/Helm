@@ -1033,12 +1033,16 @@ impl Recorder {
             .cost_micros(cost_micros)
             .at(helm_store::now_ms())
             .build();
-        if let Err(error) = self.store.record_usage(&row).await {
-            tracing::warn!(
+        match self.store.record_usage(&row).await {
+            Ok(()) => {
+                let id = self.conversation_id.clone();
+                let _ = self.events.send(CoreEvent::UsageChanged(id));
+            }
+            Err(error) => tracing::warn!(
                 "usage of a turn of {} not recorded: {}",
                 self.conversation_id,
                 error
-            );
+            ),
         }
     }
 

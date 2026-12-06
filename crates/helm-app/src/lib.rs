@@ -14,7 +14,9 @@ mod inspector;
 mod language;
 mod listing;
 mod mentions;
+mod overview;
 mod palette;
+mod routines;
 mod search;
 mod sending;
 mod settings;
@@ -230,6 +232,12 @@ struct Workspace {
     /// The agents Helm knows, for new conversations.
     #[builder(default = signal(Vec::new()))]
     agents: Signal<Vec<helm_protocol::core::AgentInfo>>,
+    /// The overview page.
+    #[builder(default = overview::Overview::builder().build())]
+    overview: overview::Overview,
+    /// The schedules page and its dialogs.
+    #[builder(default = routines::Routines::builder().build())]
+    routines: routines::Routines,
     /// The agent menu of "new conversation" is open.
     #[builder(default = signal(false))]
     agent_menu: Signal<bool>,
@@ -339,6 +347,7 @@ impl Workspace {
                     self.refresh().await;
                     self.load_agents().await;
                     self.load_tasks().await;
+                    self.load_schedules().await;
                     self.load_accounts().await;
                 }
                 Err(error) => {
@@ -537,6 +546,10 @@ impl Workspace {
                 move || self.search.open.get(),
                 move || self.search_dialog(),
             ))
+            .child(when(
+                move || self.routines.later.with(Option::is_some),
+                move || self.later_dialog(),
+            ))
     }
 
     /// The conversation page: one column, or two side by side (§6.2).
@@ -607,13 +620,22 @@ impl Workspace {
             .border_color(move || Self::raised(self.route.get() == edge).1)
             .bg(move || Self::raised(self.route.get() == fill).0)
             .hover(|s| s.bg(token("fill")))
+            .label(route.label())
             .on_press(move || self.route.set(target.clone()))
             .child(view().text_color(token("text-muted")).child(route.icon()))
             .child(
                 text(route.label())
                     .text_size(px(BODY))
-                    .font_weight(FontWeight::MEDIUM),
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_1(),
             )
+            // What waits for the user, beside 总览.
+            .child(when(
+                move || route == Route::Overview && self.waiting_on_me() > 0,
+                move || {
+                    ui::count_pill(move || self.waiting_on_me().to_string())
+                },
+            ))
     }
 
     /// The expanded sidebar: the brand and its toggle, the entries, then
@@ -955,12 +977,15 @@ impl Workspace {
                 move || self.settings_page(),
             ))
             .child(when(
-                showing(|route| {
-                    matches!(
-                        route,
-                        Route::Overview | Route::Routines | Route::Agents
-                    )
-                }),
+                showing(|route| matches!(route, Route::Overview)),
+                move || self.overview_page(),
+            ))
+            .child(when(
+                showing(|route| matches!(route, Route::Routines)),
+                move || self.routines_page(),
+            ))
+            .child(when(
+                showing(|route| matches!(route, Route::Agents)),
                 move || self.placeholder_page(),
             ))
     }

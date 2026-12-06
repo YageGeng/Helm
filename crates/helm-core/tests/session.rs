@@ -14,13 +14,14 @@ use helm_protocol::HelmPaths;
 use helm_protocol::core::RpcNotification;
 use helm_protocol::core::{
     ClientKind, CoreEndpoint, CoreEvent, Delivery, ForkConversation, GetConfig,
-    Handoff, ListChatItems, ListConversations, RespondPermission, SendMessage,
-    SetConfig,
+    GetQueue, Handoff, ListChatItems, ListConversations, ListSchedules,
+    NewSchedule, RespondPermission, SendMessage, SetConfig,
 };
 use helm_protocol::model::{
     ChatContent, ChatItem, ContextUsage, ConversationId, ConversationKind,
     NewConversation, NewProject, PermissionItem, StopReason, TurnEnd,
 };
+use helm_protocol::schedule::{RunStatus, ScheduleSpec, ScheduleTarget};
 use helm_store::Store;
 use tokio::sync::{mpsc, oneshot};
 
@@ -590,6 +591,84 @@ async fn codex_conversation_through_the_core() {
         "fork remembers: {reply:?}"
     );
     drop(forker);
+
+    // 7. A message scheduled once, coming due while a turn runs, waits in
+    //    the queue and then runs as a turn of its own
+    //    (`docs/specs/M5-overview-schedules.md` §4.4).
+    let scheduled = watcher
+        .client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .project_id(conversation.project_id.clone().expect("project"))
+                .agent_id("codex-acp")
+                .title("scheduled")
+                .build(),
+        )
+        .await
+        .expect("conversation");
+    let mut planner = Watcher::connect(&paths, scheduled.id.clone()).await;
+    planner
+        .client
+        .call(
+            SendMessage::builder()
+                .conversation_id(scheduled.id.clone())
+                .text(
+                    "Count from 1 to 120, one number per line, without any \
+                     tools.",
+                )
+                .build(),
+        )
+        .await
+        .expect("turn starts");
+    planner
+        .until(|content| matches!(content, ChatContent::AgentMessage { .. }))
+        .await;
+    let once = planner
+        .client
+        .call(NewSchedule {
+            title: String::new(),
+            spec: ScheduleSpec::Once {
+                at: helm_store::now_ms() + 1_000,
+            },
+            target: ScheduleTarget::Message {
+                conversation_id: scheduled.id.clone(),
+                text: "Reply with exactly: scheduled-ok".into(),
+            },
+        })
+        .await
+        .expect("schedule created");
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let listed = planner.client.call(ListSchedules {}).await.unwrap();
+            let held = listed.into_iter().find(|s| s.id == once.id);
+            if let Some(run) = held.and_then(|s| s.last_run) {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the schedule ran within 10 seconds");
+    assert_eq!(run.status, RunStatus::Started, "scheduled: {run:?}");
+    let queue = planner
+        .client
+        .call(GetQueue {
+            conversation_id: scheduled.id.clone(),
+        })
+        .await
+        .expect("queue");
+    assert_eq!(queue.items.len(), 1, "queued behind the turn: {queue:?}");
+    let end = planner.turn_end().await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "counting: {end:?}");
+    let end = planner.turn_end().await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "scheduled: {end:?}");
+    assert!(
+        planner.last_reply().contains("scheduled-ok"),
+        "scheduled reply: {:?}",
+        planner.last_reply()
+    );
+    drop(planner);
 
     core.stop().await;
     let _ = stop_daemon.send(());

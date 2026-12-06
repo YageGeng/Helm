@@ -22,5 +22,8 @@ serde_json = { workspace = true }
 typed-builder = { workspace = true }
 uuid = { workspace = true }
 
+# Time
+jiff = { workspace = true }
+
 # Errors and logging
 thiserror = { workspace = true }

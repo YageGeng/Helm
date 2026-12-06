@@ -1,9 +1,37 @@
 //! Messages shared by Helm's processes: the daemon's NDJSON protocol, the
 //! core's handshake and the files under `~/.helm` that point at them.
 
+/// Declares a string id stored as TEXT and sent as a JSON string.
+macro_rules! string_id {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        #[derive(
+            Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord,
+            serde::Serialize, serde::Deserialize,
+        )]
+        #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(transparent))]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+
+        impl $name {
+            /// A new random id.
+            pub fn random() -> Self {
+                Self(uuid::Uuid::new_v4().to_string())
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    )*};
+}
+
 pub mod core;
 pub mod daemon;
 pub mod model;
+pub mod schedule;
 
 use std::path::{Path, PathBuf};
 

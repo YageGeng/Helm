@@ -293,7 +293,7 @@ impl Workspace {
     }
 
     /// The columns showing conversation `id`.
-    fn showing(self, id: &ConversationId) -> Vec<ChatPane> {
+    pub(crate) fn showing(self, id: &ConversationId) -> Vec<ChatPane> {
         self.panes.with(|panes| {
             panes
                 .iter()
@@ -364,6 +364,11 @@ impl Workspace {
             }
             CoreEvent::LoginEnded(ended) => self.login_ended(ended),
             CoreEvent::AccountQuota(quota) => self.quota_read(quota),
+            CoreEvent::UsageChanged(_) => self.overview.usage.changed(),
+            CoreEvent::ScheduleChanged(schedule) => {
+                self.schedule_changed(schedule)
+            }
+            CoreEvent::ScheduleRemoved(id) => self.schedule_removed(&id),
         }
     }
 }
@@ -456,7 +461,7 @@ impl ChatPane {
     }
 
     /// The open conversation's id.
-    fn open_id(self) -> Option<ConversationId> {
+    pub(crate) fn open_id(self) -> Option<ConversationId> {
         self.conversation.get()
     }
 
@@ -666,9 +671,10 @@ impl ChatPane {
             ))
             .child(when(move || self.has_queue(), move || self.queue_list()))
             .child(when(
-                move || self.send_card.get() && self.running(),
-                move || self.send_card(),
+                move || self.has_scheduled(),
+                move || self.scheduled_line(),
             ))
+            .child(when(move || self.send_card.get(), move || self.send_card()))
             .child(when(
                 move || {
                     self.picker.get().is_some_and(|open| {
@@ -1511,14 +1517,10 @@ impl ChatPane {
                             .child(self.setting_buttons())
                             .child(self.account_button())
                             .child(view().flex_1())
-                            .child(when(
-                                move || self.running(),
-                                move || {
-                                    ui::tool(Icon::ChevronDown, t!("发送方式"), 28.0, move || {
-                                        self.send_card.update(|open| *open = !*open);
-                                    })
-                                },
-                            ))
+                            // Always offered: 预约发送 needs no running turn.
+                            .child(ui::tool(Icon::ChevronDown, t!("发送方式"), 28.0, move || {
+                                self.send_card.update(|open| *open = !*open);
+                            }))
                             .child(
                                 when(
                                     move || self.running(),

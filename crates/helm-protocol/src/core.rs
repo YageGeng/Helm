@@ -12,7 +12,10 @@ use typed_builder::TypedBuilder;
 use crate::model::{
     Account, AccountId, AccountQuota, ChatItem, ConfigOption, ContextUsage,
     Conversation, ConversationId, NewConversation, NewProject, NewTask,
-    Project, ProjectId, Task, TaskId, TaskStatus,
+    Project, ProjectId, Task, TaskId, TaskStatus, UsageSummary,
+};
+use crate::schedule::{
+    Schedule, ScheduleId, ScheduleRun, ScheduleSpec, ScheduleTarget,
 };
 
 /// Version of the client ↔ core protocol; `system.hello` refuses others.
@@ -668,6 +671,14 @@ pub struct LoginEnded {
     pub outcome: LoginOutcome,
 }
 
+/// Params of `usage.summary`: token use of the last `days` local days
+/// (1 to 90), of one agent or all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageQuery {
+    pub days: u32,
+    pub agent_id: Option<String>,
+}
+
 /// Params of `account.quotas`: the last quota reading of every
 /// Helm-managed account that has one (`docs/specs/M5-accounts.md` §3.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,6 +688,61 @@ pub struct ListQuotas {}
 /// the result is what `account.quotas` then returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshQuotas {}
+
+/// Params of `schedule.list`: every schedule with its latest run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSchedules {}
+
+/// Params of `schedule.create`. An empty title takes the text's first
+/// line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewSchedule {
+    pub title: String,
+    pub spec: ScheduleSpec,
+    pub target: ScheduleTarget,
+}
+
+/// Params of `schedule.update`: the fields given change. A new spec or
+/// re-enabling plans the next run from now; pausing drops it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TypedBuilder)]
+pub struct UpdateSchedule {
+    pub id: ScheduleId,
+    #[builder(default, setter(strip_option))]
+    pub title: Option<String>,
+    #[builder(default, setter(strip_option))]
+    pub spec: Option<ScheduleSpec>,
+    #[builder(default, setter(strip_option))]
+    pub target: Option<ScheduleTarget>,
+    #[builder(default, setter(strip_option))]
+    pub enabled: Option<bool>,
+}
+
+/// Params of `schedule.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSchedule {
+    pub id: ScheduleId,
+}
+
+/// Params of `schedule.run_now`: runs it once now, its plan unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSchedule {
+    pub id: ScheduleId,
+}
+
+/// Params of `schedule.runs`: its runs, newest first, started before
+/// `before` (Unix milliseconds) when given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListScheduleRuns {
+    pub id: ScheduleId,
+    pub before: Option<i64>,
+    pub limit: u32,
+}
+
+/// Params of `schedule.mark_seen`: every run of the schedule is seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkScheduleSeen {
+    pub id: ScheduleId,
+}
 
 /// The empty result of methods that only succeed or fail.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,6 +808,14 @@ core_methods! {
     ListQuotas => "account.quotas", Vec<AccountQuota>;
     RefreshQuotas => "account.quota_refresh", Vec<AccountQuota>;
     MarkRead => "conversation.mark_read", Ack;
+    UsageQuery => "usage.summary", UsageSummary;
+    ListSchedules => "schedule.list", Vec<Schedule>;
+    NewSchedule => "schedule.create", Schedule;
+    UpdateSchedule => "schedule.update", Schedule;
+    DeleteSchedule => "schedule.delete", Ack;
+    RunSchedule => "schedule.run_now", ScheduleRun;
+    ListScheduleRuns => "schedule.runs", Vec<ScheduleRun>;
+    MarkScheduleSeen => "schedule.mark_seen", Ack;
 }
 
 /// A notification the core sends, typed.
@@ -786,6 +860,16 @@ pub enum CoreEvent {
     /// An account's quota was read.
     #[serde(rename = "account.quota")]
     AccountQuota(AccountQuota),
+    /// A turn of this conversation recorded its token use: usage
+    /// summaries are out of date.
+    #[serde(rename = "usage.changed")]
+    UsageChanged(ConversationId),
+    /// A schedule was created, changed or ran; it carries its latest run.
+    #[serde(rename = "schedule.changed")]
+    ScheduleChanged(Schedule),
+    /// A schedule was deleted.
+    #[serde(rename = "schedule.removed")]
+    ScheduleRemoved(ScheduleId),
 }
 
 impl From<CoreEvent> for RpcNotification {
@@ -939,6 +1023,8 @@ impl RpcError {
     pub const NOT_FOUND: i32 = -32004;
     /// The conversation's agent is unknown or could not start.
     pub const AGENT_UNAVAILABLE: i32 = -32005;
+    /// The record changed while the request ran; read it and try again.
+    pub const CONFLICT: i32 = -32006;
 
     /// Builds an error with a code and message.
     pub fn new(code: i32, message: impl Into<String>) -> Self {
@@ -946,6 +1032,11 @@ impl RpcError {
             code,
             message: message.into(),
         }
+    }
+
+    /// A refusal of params that do not make sense, for the user to read.
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::new(Self::INVALID_PARAMS, message)
     }
 }
 
