@@ -34,6 +34,8 @@ use super::limits::{AccountPick, LimitHit};
 use super::queue::{Outgoing, Queue};
 use super::recorder::{Recorder, TEXT_FLUSH};
 use super::{SessionCommand, Sessions};
+use crate::delegations::Delegations;
+use crate::profiles::Brief;
 
 /// The agent process a session talks to.
 struct AgentProcess {
@@ -170,6 +172,7 @@ impl AgentSession {
         };
         tracing::warn!("session of {} ended: {}", self.conversation_id, error);
         self.recorder.fail(error.clone()).await;
+        self.sessions.turn_ended(&self.conversation_id);
         commands.close();
         while let Ok(command) = commands.try_recv() {
             command.refuse(RpcError::new(
@@ -397,6 +400,7 @@ impl AgentSession {
                             self.sessions.resumes.settle(&self.conversation_id);
                         }
                         self.drain(&live, outcome.normally).await;
+                        self.sessions.turn_ended(&self.conversation_id);
                     }
                 },
                 _ = &mut exited => return Err("the agent process exited".to_owned()),
@@ -542,35 +546,49 @@ impl AgentSession {
         })
     }
 
-    /// What `conversation`'s profile tells a new ACP session; `None`
-    /// without a profile.
+    /// What `conversation`'s profile, and its right to delegate, tell a
+    /// new ACP session; `None` when there is nothing to tell.
     async fn brief(
         &self,
         conversation: &Conversation,
     ) -> Result<Option<String>, String> {
-        let Some(id) = &conversation.profile_id else {
-            return Ok(None);
+        let store = &self.sessions.store;
+        let profile = match &conversation.profile_id {
+            Some(id) => {
+                let profile = store
+                    .profile(id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if profile.is_none() {
+                    tracing::warn!(
+                        "profile {} of {} is gone; no role sent",
+                        id,
+                        conversation.id
+                    );
+                }
+                profile
+            }
+            None => None,
         };
-        let profile = self
-            .sessions
-            .store
-            .profile(id)
+        let delegates = Delegations::may_delegate(store, conversation)
             .await
             .map_err(|error| error.to_string())?;
-        let Some(profile) = profile else {
-            tracing::warn!(
-                "profile {} of {} is gone; no brief sent",
-                id,
-                conversation.id
-            );
+        if profile.is_none() && !delegates {
             return Ok(None);
-        };
+        }
         tracing::info!(
-            "{} will brief its new session as {}",
+            "{} will brief its new session (profile: {}, delegates: {})",
             conversation.id,
-            profile.name
+            profile
+                .as_ref()
+                .map_or("none", |profile| profile.name.as_str()),
+            delegates
         );
-        Ok(Some(crate::profiles::Brief(&profile).to_string()))
+        let brief = Brief {
+            profile: profile.as_ref(),
+            delegates,
+        };
+        Ok(Some(brief.to_string()))
     }
 
     /// Sets `id` to `value` at the agent, the way `route` says.

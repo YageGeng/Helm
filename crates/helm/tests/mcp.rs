@@ -9,9 +9,12 @@ use helm_client::{CoreClient, CoreClientError};
 use helm_core::CoreServer;
 use helm_daemon::Server;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, CoreEvent, ListProjects, ListTodos, McpTools,
-    McpToolsets, ReadCommand, RemoveTodo, RpcNotification, RunCommand,
+    AgentDispatch, CancelAgentCall, ClientKind, CoreEndpoint, CoreEvent,
+    ListAgentCalls, ListProjects, ListTodos, McpAgentStatus, McpCancelCall,
+    McpListAgents, McpTools, McpToolsets, ReadCommand, RemoveTodo,
+    RpcNotification, RunCommand, SaveProfile,
 };
+use helm_protocol::delegation::{CallState, MAX_OPEN_CALLS};
 use helm_protocol::model::{
     Conversation, ConversationId, ConversationKind, NewConversation,
     NewProject, ProjectId,
@@ -262,11 +265,16 @@ async fn helm_mcp_serves_one_conversations_todos() {
     let chat = core.chat(None, None, json!({})).await;
     let child = core.chat(None, Some(chat.id.clone()), json!({})).await;
 
-    // The chat's agent sees its to-do tools and keeps a list.
+    // The chat's agent sees its to-do tools and keeps a list; it may
+    // delegate too.
     let mut mcp = Mcp::start(&paths, &token(&paths, &chat.id.0)).await;
     assert_eq!(
         mcp.tools().await,
         [
+            "agent_cancel",
+            "agent_dispatch",
+            "agent_list",
+            "agent_status",
             "terminal_read",
             "terminal_run",
             "terminal_stop",
@@ -365,6 +373,7 @@ async fn helm_mcp_serves_one_conversations_todos() {
         McpToolsets {
             todos: false,
             commands: true,
+            delegation: false,
         }
     );
 
@@ -513,5 +522,149 @@ async fn helm_mcp_runs_reads_and_stops_commands() {
     assert!(refused.to_string().contains("does not have"), "{refused}");
     assert!(!work.join("nope").exists());
 
+    core.stop().await;
+}
+
+/// A writing delegation to `target` under `call_ref`: it waits for a turn
+/// end, so no agent starts.
+fn dispatch(
+    target: (Option<&str>, Option<&str>),
+    call_ref: &str,
+) -> AgentDispatch {
+    AgentDispatch {
+        profile_id: target.0.map(str::to_owned),
+        agent_id: target.1.map(str::to_owned),
+        instruction: format!("Do part {call_ref}."),
+        call_ref: call_ref.to_owned(),
+        read_only: Some(false),
+    }
+}
+
+#[tokio::test]
+async fn delegations_are_one_level_deep_capped_and_deduplicated() {
+    let core = TestCore::start("delegate").await;
+    let parent = core.chat(None, None, json!({})).await;
+    let child = core.chat(None, Some(parent.id.clone()), json!({})).await;
+    let as_parent = core.as_mcp(&parent.id).await;
+    let as_child = core.as_mcp(&child.id).await;
+
+    // Only one level: a child has no agent tools and is refused them.
+    assert!(as_parent.call(McpTools {}).await.expect("sets").delegation);
+    assert!(!as_child.call(McpTools {}).await.expect("sets").delegation);
+    as_child
+        .call(dispatch((None, Some("codex-acp")), "deep"))
+        .await
+        .expect_err("a child cannot delegate");
+
+    // A plain chat may call every profile and every agent as it is.
+    let save = |name: &str, callable| {
+        SaveProfile::builder()
+            .name(name)
+            .agent_id("codex-acp")
+            .callable(callable)
+            .build()
+    };
+    let helper = core
+        .desktop
+        .call(save("Helper", None))
+        .await
+        .expect("saved");
+    let other = core.desktop.call(save("Other", None)).await.expect("saved");
+    let lead = core
+        .desktop
+        .call(save("Lead", Some(vec![helper.id.clone()])))
+        .await
+        .expect("saved");
+    let targets = as_parent.call(McpListAgents {}).await.expect("targets");
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.profile_id.as_ref() == Some(&other.id))
+    );
+    assert!(targets.iter().any(|t| t.profile_id.is_none()));
+
+    // A profile's chat may call only the profiles it lists.
+    let mut as_lead = NewConversation::builder()
+        .kind(ConversationKind::Chat)
+        .agent_id("codex-acp")
+        .build();
+    as_lead.profile_id = Some(lead.id.clone());
+    let lead_chat = core.desktop.call(as_lead).await.expect("chat");
+    let lead_mcp = core.as_mcp(&lead_chat.id).await;
+    let targets = lead_mcp.call(McpListAgents {}).await.expect("targets");
+    let names: Vec<_> = targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Helper"]);
+    lead_mcp
+        .call(dispatch((Some(&other.id.0), None), "o"))
+        .await
+        .expect_err("not callable");
+    lead_mcp
+        .call(dispatch((None, Some("codex-acp")), "raw"))
+        .await
+        .expect_err("a profile's chat calls no plain agent");
+    let call = lead_mcp
+        .call(dispatch((Some(&helper.id.0), None), "h"))
+        .await
+        .expect("callable");
+    assert_eq!(call.state, CallState::Queued);
+
+    // The same ref returns the first call; another task under it is
+    // refused.
+    let first = as_parent
+        .call(dispatch((None, Some("codex-acp")), "r0"))
+        .await
+        .expect("dispatched");
+    let again = as_parent
+        .call(dispatch((None, Some("codex-acp")), "r0"))
+        .await
+        .expect("same ref");
+    assert_eq!(again.id, first.id);
+    let mut changed = dispatch((None, Some("codex-acp")), "r0");
+    changed.instruction = "Something else.".into();
+    as_parent.call(changed).await.expect_err("ref reused");
+
+    // At most ten open at once; cancelling one makes room.
+    for index in 1..MAX_OPEN_CALLS {
+        as_parent
+            .call(dispatch((None, Some("codex-acp")), &format!("r{index}")))
+            .await
+            .expect("under the cap");
+    }
+    as_parent
+        .call(dispatch((None, Some("codex-acp")), "over"))
+        .await
+        .expect_err("over the cap");
+    let listed = core
+        .desktop
+        .call(ListAgentCalls {
+            parent_id: parent.id.clone(),
+        })
+        .await
+        .expect("listed");
+    assert_eq!(listed.len(), MAX_OPEN_CALLS);
+    // The parent cancels one itself: no news comes back for it, so no
+    // agent starts.
+    let cancelled = as_parent
+        .call(McpCancelCall {
+            call_id: first.id.0.clone(),
+        })
+        .await
+        .expect("cancelled");
+    assert_eq!(cancelled.state, CallState::Cancelled);
+    assert!(cancelled.delivered);
+    as_parent
+        .call(dispatch((None, Some("codex-acp")), "over"))
+        .await
+        .expect("room again");
+    let status = as_parent.call(McpAgentStatus {}).await.expect("status");
+    assert!(status.iter().all(|call| call.state == CallState::Queued
+        || call.state == CallState::Cancelled));
+    // The user's cancel of a call that is not the conversation's.
+    core.desktop
+        .call(CancelAgentCall {
+            id: helm_protocol::delegation::CallId("none".into()),
+        })
+        .await
+        .expect_err("no such call");
     core.stop().await;
 }

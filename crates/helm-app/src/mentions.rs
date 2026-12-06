@@ -1,6 +1,6 @@
-//! `@` references to project files in the composer: candidates as the
-//! user types, written into the text as `@path`
-//! (`docs/specs/M2-session.md` §2.9, 2.4c).
+//! `@` references in the composer: agents to delegate to, then project
+//! files, as the user types, written into the text as `@name`
+//! (`docs/specs/M2-session.md` §2.9, 2.4c; `M5-agents.md` §5.4).
 
 use helm_protocol::core::ListFiles;
 use nsh_base::theme;
@@ -39,18 +39,30 @@ impl ChatPane {
         effect(move || {
             let draft = self.draft.get();
             let query = typed_mention(&draft).map(str::to_owned);
-            let project_id = match (query.as_ref(), self.conversation.get()) {
+            let open = match (query.as_ref(), self.conversation.get()) {
                 (Some(_), Some(id)) => {
                     self.workspace.conversations.with(|all| {
-                        all.iter()
-                            .find(|c| c.id == id)
-                            .and_then(|c| c.project_id.clone())
+                        all.iter().find(|c| c.id == id).map(|c| {
+                            (c.project_id.clone(), c.parent_id.is_none())
+                        })
                     })
                 }
                 _ => None,
             };
-            let (Some(query), Some(project_id)) = (query, project_id) else {
+            let (Some(query), Some((project_id, delegates))) = (query, open)
+            else {
                 self.mentions.set(Vec::new());
+                return;
+            };
+            // Agents first: only a conversation that may delegate offers
+            // them (`docs/specs/M5-agents.md` §5.4).
+            let agents = if delegates {
+                self.agent_mentions(&query)
+            } else {
+                Vec::new()
+            };
+            self.mentions.set(agents.clone());
+            let Some(project_id) = project_id else {
                 return;
             };
             self.workspace.task(async move {
@@ -66,7 +78,8 @@ impl ChatPane {
                     Ok(paths) => {
                         let current = self.draft.get_untracked();
                         if typed_mention(&current) == Some(query.as_str()) {
-                            self.mentions.set(paths);
+                            self.mentions
+                                .set(agents.into_iter().chain(paths).collect());
                         }
                     }
                     Err(error) => {
@@ -75,6 +88,33 @@ impl ChatPane {
                 }
             });
         });
+    }
+
+    /// The names of the agents matching `query`, ignoring case: pinned
+    /// profiles, the other profiles, then the agents as they are.
+    fn agent_mentions(self, query: &str) -> Vec<String> {
+        let query = query.to_lowercase();
+        let matches = |name: &str| name.to_lowercase().contains(&query);
+        let mut profiles =
+            self.workspace.my_agents.profiles.with_untracked(|all| {
+                all.iter()
+                    .filter(|p| p.archived_at.is_none() && matches(&p.name))
+                    .map(|p| (!p.pinned, p.name.clone()))
+                    .collect::<Vec<_>>()
+            });
+        // Stable: pinned first, each group in the listed order.
+        profiles.sort_by_key(|(unpinned, _)| *unpinned);
+        let agents = self.workspace.agents.with_untracked(|all| {
+            all.iter()
+                .filter(|a| a.available && matches(&a.name))
+                .map(|a| a.name.clone())
+                .collect::<Vec<_>>()
+        });
+        profiles
+            .into_iter()
+            .map(|(_, name)| name)
+            .chain(agents)
+            .collect()
     }
 
     /// Writes the reference to `path` over the `@` word being typed.

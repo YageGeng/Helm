@@ -122,6 +122,9 @@ pub(crate) struct Sessions {
     resumes: Resumes,
     /// Signs the helm-mcp entry every ACP session gets.
     mcp: Arc<McpKey>,
+    /// Every conversation whose turn ended or whose session failed, for
+    /// the delegations that wait on it.
+    turn_ends: mpsc::UnboundedSender<ConversationId>,
     /// Connected on first use, so a core with no sessions needs no daemon.
     daemon: OnceCell<DaemonLink>,
     live: tokio::sync::Mutex<
@@ -131,13 +134,14 @@ pub(crate) struct Sessions {
 
 impl Sessions {
     /// Sessions of the conversations in `store`, telling clients through
-    /// `events`.
+    /// `events` and turn ends through `turn_ends`.
     pub(crate) fn new(
         paths: HelmPaths,
         store: Store,
         events: broadcast::Sender<CoreEvent>,
         quotas: Arc<Quotas>,
         mcp: Arc<McpKey>,
+        turn_ends: mpsc::UnboundedSender<ConversationId>,
     ) -> Self {
         Self {
             paths,
@@ -145,6 +149,7 @@ impl Sessions {
             events,
             quotas,
             mcp,
+            turn_ends,
             resumes: Resumes::default(),
             daemon: OnceCell::new(),
             live: tokio::sync::Mutex::new(HashMap::new()),
@@ -742,6 +747,11 @@ impl Sessions {
             ));
         }
         Ok(())
+    }
+
+    /// Tells whoever waits on turn ends that `id`'s turn is over.
+    pub(crate) fn turn_ended(&self, id: &ConversationId) {
+        let _ = self.turn_ends.send(id.clone());
     }
 
     /// The error of a command whose session ended before answering.

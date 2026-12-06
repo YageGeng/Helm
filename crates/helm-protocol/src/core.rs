@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
+use crate::delegation::{AgentCall, CallId, CallTarget};
 use crate::model::{
     Account, AccountId, AccountQuota, ChatItem, ConfigOption, ContextUsage,
     Conversation, ConversationId, NewConversation, NewProject, NewTask,
@@ -805,6 +806,9 @@ pub struct McpToolsets {
     /// `terminal_run` and `terminal_stop`; `terminal_read` is always
     /// there. Not in a read-only conversation.
     pub commands: bool,
+    /// `agent_list`, `agent_dispatch`, `agent_status`, `agent_cancel`.
+    #[serde(default)]
+    pub delegation: bool,
 }
 
 /// Params of `mcp.todo_list`: the calling conversation's to-dos.
@@ -926,6 +930,61 @@ pub struct ArchiveProfile {
     pub id: ProfileId,
 }
 
+/// Params of `agent_call.list`: the delegations a conversation made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentCalls {
+    pub parent_id: ConversationId,
+}
+
+/// Params of `agent_call.cancel`: the user stops a delegation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelAgentCall {
+    pub id: CallId,
+}
+
+/// Params of `mcp.agent_list`: whom the calling conversation may
+/// delegate to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpListAgents {}
+
+/// Params of `mcp.agent_dispatch`: hands a subtask to a profile or an
+/// agent (`docs/specs/M5-agents.md` §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AgentDispatch {
+    /// The profile to delegate to, as agent_list gives it.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Or an agent called as it is (`codex-acp`), without a role.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// What to do, 1-20000 characters: the child sees nothing else.
+    pub instruction: String,
+    /// Your key for this subtask, 1-200 characters: sending the same key
+    /// again returns the first delegation instead of a second one.
+    #[serde(rename = "ref")]
+    pub call_ref: String,
+    /// Keep the child from changing files; profiles default to their own
+    /// mode, plain agents to read-only.
+    #[serde(default)]
+    pub read_only: Option<bool>,
+}
+
+/// Params of `mcp.agent_status`: the calling conversation's delegations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpAgentStatus {}
+
+/// Params of `mcp.agent_cancel`: stops one of the calling conversation's
+/// delegations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpCancelCall {
+    /// The delegation's id, as agent_dispatch returned it.
+    pub call_id: String,
+}
+
 /// The empty result of methods that only succeed or fail.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {}
@@ -1011,6 +1070,12 @@ core_methods! {
     RunCommand => "mcp.terminal_run", CommandOutput;
     ReadCommand => "mcp.terminal_read", CommandOutput;
     StopCommand => "mcp.terminal_stop", Ack;
+    ListAgentCalls => "agent_call.list", Vec<AgentCall>;
+    CancelAgentCall => "agent_call.cancel", AgentCall;
+    McpListAgents => "mcp.agent_list", Vec<CallTarget>;
+    AgentDispatch => "mcp.agent_dispatch", AgentCall;
+    McpAgentStatus => "mcp.agent_status", Vec<AgentCall>;
+    McpCancelCall => "mcp.agent_cancel", AgentCall;
 }
 
 /// A notification the core sends, typed.
@@ -1068,6 +1133,9 @@ pub enum CoreEvent {
     /// A profile was created, changed or archived.
     #[serde(rename = "profile.changed")]
     ProfileChanged(AgentProfile),
+    /// A delegation was made or changed.
+    #[serde(rename = "agent_call.changed")]
+    AgentCallChanged(AgentCall),
     /// A conversation's to-dos changed; every group it has.
     #[serde(rename = "todo.changed")]
     TodosChanged(ConversationTodos),

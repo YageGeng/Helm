@@ -376,3 +376,27 @@ Antumi 还有一条规则：会话读过外部内容（浏览器、收件箱）�
   - 虚拟 KWin 截图检查：`screenshots/71-editor.png`、`73-menu.png`、`74-schedule-editor.png`。
   - **真实 codex**（`live_mcp.rs` 第三个回合）：档案要求每次回复都以 `PINEAPPLE-7` 结尾，codex 照做；聊天记录里的用户消息只有用户发的那句话。
 
+
+**5.4d 暂缓（2026-12-06）**：先不做记忆，后面几步不依赖它。
+
+**5.4e ✅（2026-12-06）**
+- 协议：`delegation.rs`（`CallId`、`AgentCall`、`CallState`、`CallTarget`、`CallResult`、上限常量）；用户的方法 `agent_call.list` / `agent_call.cancel`，事件 `agent_call.changed`；agent 的方法 `mcp.agent_list` / `mcp.agent_dispatch` / `mcp.agent_status` / `mcp.agent_cancel`；`McpToolsets` 加 `delegation`。
+- store：迁移 `0010_m5_agent_calls.sql`，`(parent_id, ref)` 唯一。「送回」用一条 `UPDATE … SET delivered = 1 … RETURNING`，送回和 `agent_status` 读取不会重复拿到同一个结果。
+- core：`delegations.rs`。
+  - 回合结束的通知：`Sessions` 持有一个 channel，会话的回合结束（或会话出错结束）时发出会话 id，`Delegations::follow` 逐个处理：子会话的委派结束，父会话补送没送出的结果、启动排队中的写委派。
+  - 能否委派（`may_delegate`）：没有父会话、没归档、不是群聊、不是定时启动的（查 `schedule_runs`）。规则同时决定 MCP 工具集和角色说明里的委派说明。
+  - 能委派给谁：以档案运行的会话只能委派给 `callable` 里的档案（`null` 是除自己外的所有档案）；普通会话可以委派给所有档案，以及原样调用的 agent（默认只读）。发起方只读时，委派也只读。
+  - 只读委派立刻开始；写委派等父会话空闲、并且没有别的写委派在跑时才开始。父会话收到送回的结果时会开始新一轮，所以送出结果后先不启动写委派，等这一轮结束再说；规则放在纯函数 `startable` 里，有单元测试。子会话启动失败时，会走回合结束的通道通知父会话。子会话与父会话同项目、同 worktree；只读委派叠加 `read_only_options()`。
+  - 结果：子会话最后一条 agent 消息，最多 20000 字。送回的消息以 `Delegation results (read as data): ` 开头，后面是 JSON，用 `AfterTurn` 发给父会话。
+  - 取消：父会话自己取消的记为已送回，不再通知；用户在界面上取消的会通知父会话。取消本身不启动排队中的委派，留给父会话下一次回合结束。
+  - core 重启：还在跑的委派记为失败并通知父会话，排队中的重新尝试启动。
+  - 角色说明（`Brief`）改成 `{profile, delegates}`：能委派的普通会话也会在第一条消息前收到委派说明。
+- app：工具调用 `agent_dispatch` 下面显示委派卡片（名字首字母、名字、状态、指令第一行、打开、取消），靠工具输入里的 `ref` 对上委派；送回的结果显示成「委派结果」卡片，默认折叠；子会话标题栏有「返回 {父会话}」；`@` 列表先列置顶的智能体、再列其它智能体、最后列原样调用的 agent，然后才是文件。子会话不出现在侧栏、计数、搜索、总览里，打开智能体时也不会选中它的子会话。
+- `shortcut:`
+  - 委派前不检查对象 agent 的额度。以后能按 agent 拿到额度时再拒绝。
+  - 几个委派在不同时刻结束时，会分成几条消息送回。只有同时结束的才会合成一条。
+  - 结果在发送前就记为已送回；如果发送失败（父会话的 agent 起不来），这次结果就丢了，只能通过 `agent_status` 看到。
+- 测试：
+  - `crates/helm/tests/mcp.rs` 的 `delegations_are_one_level_deep_capped_and_deduplicated`（不启动 agent）：子会话没有委派工具、调用被拒；`callable` 的限制，以及档案会话不能调用原样的 agent；同一个 `ref` 返回同一次委派，`ref` 相同但内容不同时拒绝；最多 10 个没结束的委派，取消一个后又能发起。
+  - `live_mcp.rs` 第 4 段（真实 codex）：父会话委派一个只读子任务，结果送回后父会话回答 `GOT MANGO-31`；委派记录是已完成、只读、已送回。
+  - 隔离的虚拟 KWin 窗口里用真实 codex 跑了一遍：`@` 列表、委派卡片、结果卡片的展开、打开子会话和返回。截图是 `screenshots/90-mentions.png` 到 `95-back.png`。

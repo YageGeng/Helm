@@ -8,10 +8,11 @@ use std::fmt;
 use helm_client::CoreClient;
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    AddTodos, ClientKind, CommandOutput, CoreEndpoint, CoreMethod,
-    McpCheckTodo, McpListTodos, McpTools, ReadCommand, RunCommand, StopCommand,
-    TodoCheck,
+    AddTodos, AgentDispatch, ClientKind, CommandOutput, CoreEndpoint,
+    CoreMethod, McpAgentStatus, McpCancelCall, McpCheckTodo, McpListAgents,
+    McpListTodos, McpTools, ReadCommand, RunCommand, StopCommand, TodoCheck,
 };
+use helm_protocol::delegation::{AgentCall, CallState, CallTarget};
 use helm_protocol::todo::{TodoGroup, TodoOwner};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -71,6 +72,68 @@ impl fmt::Display for CommandText<'_> {
             writeln!(f, "[earlier output left out]")?;
         }
         f.write_str(&command.output)
+    }
+}
+
+/// Whom a conversation may delegate to, as an agent reads it.
+struct TargetText<'a>(&'a [CallTarget]);
+
+impl fmt::Display for TargetText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("No one to delegate to.");
+        }
+        for target in self.0 {
+            let mode = if target.read_only {
+                "read-only"
+            } else {
+                "can write"
+            };
+            match &target.profile_id {
+                Some(id) => write!(f, "- {} (profile_id {id}", target.name)?,
+                None => write!(
+                    f,
+                    "- {} (agent_id {}",
+                    target.name, target.agent_id
+                )?,
+            }
+            writeln!(f, ", {mode}): {}", target.description)?;
+        }
+        Ok(())
+    }
+}
+
+/// Delegations as an agent reads them.
+struct CallText<'a>(&'a [AgentCall]);
+
+impl fmt::Display for CallText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("No delegations.");
+        }
+        for call in self.0 {
+            let state = match call.state {
+                CallState::Queued => "queued",
+                CallState::Running => "running",
+                CallState::Completed => "completed",
+                CallState::Failed => "failed",
+                CallState::Cancelled => "cancelled",
+            };
+            writeln!(
+                f,
+                "## {} (call {}, ref {}, {state})",
+                call.instruction.lines().next().unwrap_or_default(),
+                call.id,
+                call.call_ref
+            )?;
+            if let Some(result) = &call.result {
+                writeln!(f, "{result}")?;
+            }
+            if let Some(error) = &call.error {
+                writeln!(f, "error: {error}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -164,6 +227,57 @@ impl HelmTools {
     }
 
     #[tool(
+        description = "List the agents this conversation may delegate subtasks to: saved profiles and agents called as they are.",
+        annotations(read_only_hint = true)
+    )]
+    async fn agent_list(&self) -> CallToolResult {
+        self.answer(McpListAgents {}, |targets| {
+            TargetText(&targets).to_string()
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Delegate a subtask to a profile or an agent from agent_list. Returns at once; the child works on its own and its result comes back to you as a message after your turn ends. Give the child everything it needs in the instruction: it sees nothing else.",
+        annotations(read_only_hint = false)
+    )]
+    async fn agent_dispatch(
+        &self,
+        Parameters(dispatch): Parameters<AgentDispatch>,
+    ) -> CallToolResult {
+        self.answer(dispatch, |call| {
+            format!(
+                "delegated as call {} ({:?}); the result comes back after your turn",
+                call.id, call.state
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List the subtasks this conversation delegated, with their state and results. Results read here are not sent to you again.",
+        annotations(read_only_hint = true)
+    )]
+    async fn agent_status(&self) -> CallToolResult {
+        self.answer(McpAgentStatus {}, |calls| CallText(&calls).to_string())
+            .await
+    }
+
+    #[tool(
+        description = "Cancel a subtask this conversation delegated.",
+        annotations(read_only_hint = false, idempotent_hint = true)
+    )]
+    async fn agent_cancel(
+        &self,
+        Parameters(cancel): Parameters<McpCancelCall>,
+    ) -> CallToolResult {
+        self.answer(cancel, |call| {
+            format!("call {} is {:?}", call.id, call.state)
+        })
+        .await
+    }
+
+    #[tool(
         description = "List this conversation's to-do groups for the user and for you, with their ids.",
         annotations(read_only_hint = true)
     )]
@@ -210,6 +324,16 @@ impl HelmTools {
             Ok(sets) => {
                 if !sets.todos {
                     for name in ["todo_list", "todo_add", "todo_check"] {
+                        tools.tool_router.remove_route(name);
+                    }
+                }
+                if !sets.delegation {
+                    for name in [
+                        "agent_list",
+                        "agent_dispatch",
+                        "agent_status",
+                        "agent_cancel",
+                    ] {
                         tools.tool_router.remove_route(name);
                     }
                 }

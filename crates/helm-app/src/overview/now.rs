@@ -76,7 +76,11 @@ impl Workspace {
     fn held(self, section: Section) -> Held {
         let mut chats: Vec<Conversation> = self.conversations.with(|all| {
             all.iter()
-                .filter(|c| c.archived_at.is_none() && section.holds(c))
+                .filter(|c| {
+                    c.archived_at.is_none()
+                        && c.parent_id.is_none()
+                        && section.holds(c)
+                })
                 .cloned()
                 .collect()
         });
@@ -94,7 +98,11 @@ impl Workspace {
     pub(crate) fn waiting_on_me(self) -> usize {
         let chats = self.conversations.with(|all| {
             all.iter()
-                .filter(|c| c.archived_at.is_none() && Section::Mine.holds(c))
+                .filter(|c| {
+                    c.archived_at.is_none()
+                        && c.parent_id.is_none()
+                        && Section::Mine.holds(c)
+                })
                 .count()
         });
         chats + self.failed_schedules().len()

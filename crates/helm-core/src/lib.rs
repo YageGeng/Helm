@@ -3,6 +3,7 @@
 //! conversations' agent sessions (`docs/specs/M2-session.md`).
 
 mod accounts;
+mod delegations;
 mod files;
 mod git;
 mod mcp;
@@ -39,9 +40,10 @@ use helm_protocol::core::{
     WriteTerminal,
 };
 use helm_protocol::core::{
-    AddTodos, ArchiveProfile, CheckTodo, ClientKind, ListProfiles, ListTodos,
-    McpCheckTodo, McpListTodos, McpTools, McpToolsets, ReadCommand, RemoveTodo,
-    RunCommand, SaveProfile, StopCommand,
+    AddTodos, AgentDispatch, ArchiveProfile, CancelAgentCall, CheckTodo,
+    ClientKind, ListAgentCalls, ListProfiles, ListTodos, McpAgentStatus,
+    McpCancelCall, McpCheckTodo, McpListAgents, McpListTodos, McpTools,
+    McpToolsets, ReadCommand, RemoveTodo, RunCommand, SaveProfile, StopCommand,
 };
 use helm_protocol::core::{
     DeleteSchedule, ListScheduleRuns, ListSchedules, MarkScheduleSeen,
@@ -216,6 +218,7 @@ impl CoreServer {
     pub async fn run(self, store: Store, shutdown: impl Future<Output = ()>) {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         let mcp = Arc::new(self.mcp);
+        let (turn_ends, ended_turns) = mpsc::unbounded_channel();
         let quotas = Arc::new(quotas::Quotas::new(
             self.paths.clone(),
             store.clone(),
@@ -227,9 +230,17 @@ impl CoreServer {
             events.clone(),
             Arc::clone(&quotas),
             Arc::clone(&mcp),
+            turn_ends,
         ));
         sessions.interrupt_stale().await;
         sessions.restore_resumes().await;
+        let delegations = Arc::new(delegations::Delegations::new(
+            store.clone(),
+            events.clone(),
+            Arc::clone(&sessions),
+        ));
+        delegations.restore().await;
+        let following = Arc::clone(&delegations).follow(ended_turns);
         let tasks = tasks::Tasks::new(
             self.paths.clone(),
             store.clone(),
@@ -262,6 +273,7 @@ impl CoreServer {
             scheduler,
             todos: todos::Todos::new(store.clone(), events.clone()),
             profiles: profiles::Profiles::new(store.clone(), events.clone()),
+            delegations,
             mcp,
             events,
             version: self.version,
@@ -290,6 +302,7 @@ impl CoreServer {
         tracing::info!("core shutting down");
         poller.abort();
         schedules.abort();
+        following.abort();
         service.sessions.shutdown().await;
         if let Err(error) = std::fs::remove_file(&self.endpoint_file) {
             tracing::warn!(
@@ -337,6 +350,7 @@ struct CoreService {
     scheduler: Arc<scheduler::Scheduler>,
     todos: todos::Todos,
     profiles: profiles::Profiles,
+    delegations: Arc<delegations::Delegations>,
     /// Tells which conversation an MCP connection serves.
     mcp: Arc<mcp::McpKey>,
     /// What every connection forwards to its client.
@@ -840,6 +854,18 @@ impl CoreService {
                 })
                 .await
             }
+            ListAgentCalls::NAME => {
+                self.handle(params, async |service, list: ListAgentCalls| {
+                    service.delegations.list(&list.parent_id).await
+                })
+                .await
+            }
+            CancelAgentCall::NAME => {
+                self.handle(params, async |service, cancel: CancelAgentCall| {
+                    service.delegations.cancel(&cancel.id, None).await
+                })
+                .await
+            }
             RefreshQuotas::NAME => {
                 self.handle(params, async |service, _: RefreshQuotas| {
                     Ok(service.quotas.refresh_all().await)
@@ -853,16 +879,16 @@ impl CoreService {
         }
     }
 
-    /// The tool sets `conversation`'s agent has
-    /// (`docs/specs/M5-agents.md` §2.3): a delegated child keeps no
-    /// to-dos of its own, and an agent kept from changing files runs no
-    /// commands either.
+    /// The tool sets `conversation`'s agent has, but for delegation
+    /// (`docs/specs/M5-agents.md` §2.3): a delegated child keeps no to-dos
+    /// of its own, and an agent kept from changing files runs no
+    /// commands. Who may delegate takes a store read: `mcp.tools` adds it,
+    /// and the agent tools check it themselves.
     fn toolsets(conversation: &Conversation) -> McpToolsets {
-        let read_only = helm_agents::find_adapter(&conversation.agent_id)
-            .is_none_or(|adapter| adapter.read_only(&conversation.options));
         McpToolsets {
             todos: conversation.parent_id.is_none(),
-            commands: !read_only,
+            commands: !delegations::read_only(conversation),
+            delegation: false,
         }
     }
 
@@ -920,7 +946,14 @@ impl CoreService {
                 self.handle(params, async |service, _: McpTools| {
                     let conversation =
                         service.store.existing_conversation(id).await?;
-                    Ok(Self::toolsets(&conversation))
+                    Ok(McpToolsets {
+                        delegation: delegations::Delegations::may_delegate(
+                            &service.store,
+                            &conversation,
+                        )
+                        .await?,
+                        ..Self::toolsets(&conversation)
+                    })
                 })
                 .await
             }
@@ -959,6 +992,35 @@ impl CoreService {
             ReadCommand::NAME => {
                 self.handle(params, async |service, read: ReadCommand| {
                     service.terminals.read_command(id, &read.id, read.tail)
+                })
+                .await
+            }
+            McpListAgents::NAME => {
+                // `targets` and `dispatch` refuse who may not delegate.
+                self.handle(params, async |service, _: McpListAgents| {
+                    service.delegations.targets(id).await
+                })
+                .await
+            }
+            AgentDispatch::NAME => {
+                self.handle(params, async |service, dispatch: AgentDispatch| {
+                    service.delegations.dispatch(id, dispatch).await
+                })
+                .await
+            }
+            McpAgentStatus::NAME => {
+                // Only its own calls: a child has none.
+                self.handle(params, async |service, _: McpAgentStatus| {
+                    service.delegations.status(id).await
+                })
+                .await
+            }
+            McpCancelCall::NAME => {
+                // `cancel` finds only calls `id` made.
+                self.handle(params, async |service, cancel: McpCancelCall| {
+                    let call_id =
+                        helm_protocol::delegation::CallId(cancel.call_id);
+                    service.delegations.cancel(&call_id, Some(id)).await
                 })
                 .await
             }

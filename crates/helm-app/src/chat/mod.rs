@@ -1,6 +1,7 @@
 //! The chat page: a conversation's items as they stream in, the
 //! permission dock and the composer (`docs/specs/M2-session.md` §2.7).
 
+mod delegation;
 mod markdown;
 
 use helm_protocol::core::{
@@ -71,6 +72,9 @@ pub(crate) struct ChatPane {
     /// Images pasted into the composer, to send with the draft.
     #[builder(default = signal(Vec::new()))]
     pub(crate) images: Signal<Vec<PendingImage>>,
+    /// The delegations the conversation made.
+    #[builder(default = signal(Vec::new()))]
+    calls: Signal<Vec<helm_protocol::delegation::AgentCall>>,
     /// Files matching the `@` word being typed.
     #[builder(default = signal(Vec::new()))]
     pub(crate) mentions: Signal<Vec<String>>,
@@ -371,6 +375,11 @@ impl Workspace {
             CoreEvent::ScheduleRemoved(id) => self.schedule_removed(&id),
             CoreEvent::TodosChanged(todos) => self.todos_changed(todos),
             CoreEvent::ProfileChanged(profile) => self.profile_changed(profile),
+            CoreEvent::AgentCallChanged(call) => {
+                for pane in self.showing(&call.parent_id) {
+                    pane.call_changed(call.clone());
+                }
+            }
         }
     }
 }
@@ -388,6 +397,7 @@ impl ChatPane {
         self.images.set(Vec::new());
         self.load_config(id.clone());
         self.load_queue(id.clone());
+        self.load_calls(id.clone());
         self.send_card.set(false);
         self.load_page(id, None);
     }
@@ -769,6 +779,7 @@ impl ChatPane {
                 .truncate()
                 .flex_1(),
             )
+            .child(self.back_to_parent())
             .child(self.context_meter())
             .child(self.handoff_button())
             .child(when(split, move || {
@@ -836,6 +847,12 @@ impl ChatPane {
         let content = move || content.get();
         match kind {
             "user_message" => {
+                // Results a delegation brought back read as a card.
+                if let Some(results) =
+                    helm_protocol::delegation::CallResult::read_all(&shown())
+                {
+                    return self.results_card(results).into_element();
+                }
                 let images = match content() {
                     Some(ChatContent::UserMessage { images, .. }) => images,
                     _ => Vec::new(),
@@ -908,7 +925,7 @@ impl ChatPane {
                     })
                     .into_element()
             }
-            "tool_call" => self.tool_row(content, shown).into_element(),
+            "tool_call" => self.tool_with_call(content, shown).into_element(),
             "usage_limit" => self.limit_row(content).into_element(),
             "plan" => self.plan_card(content).into_element(),
             "permission" => {

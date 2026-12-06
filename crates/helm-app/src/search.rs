@@ -212,7 +212,9 @@ impl Workspace {
         let conversations: Vec<Entry> = self.conversations.with(|all| {
             all.iter()
                 .filter(|c| {
-                    c.kind == ConversationKind::Chat && c.archived_at.is_none()
+                    c.kind == ConversationKind::Chat
+                        && c.archived_at.is_none()
+                        && c.parent_id.is_none()
                 })
                 .filter_map(|c| {
                     let project = c

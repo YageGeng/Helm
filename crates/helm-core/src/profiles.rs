@@ -22,32 +22,67 @@ pub(crate) struct Profiles {
     saving: Mutex<()>,
 }
 
-/// What a profile's chats tell the agent before the first message
-/// (§3.3): ACP has no system prompt.
-pub(crate) struct Brief<'a>(pub(crate) &'a AgentProfile);
+/// What a conversation tells its agent before the first message
+/// (§3.3, §5.3): ACP has no system prompt. Empty without a profile or
+/// delegation.
+pub(crate) struct Brief<'a> {
+    /// The profile it runs as.
+    pub(crate) profile: Option<&'a AgentProfile>,
+    /// It may delegate (§5.1).
+    pub(crate) delegates: bool,
+}
 
 impl fmt::Display for Brief<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let profile = self.0;
-        writeln!(
-            f,
-            "You are \"{}\", an agent the user set up in Helm. Follow this role \
-             for the whole conversation.",
-            profile.name
-        )?;
-        let role = profile.instructions.trim();
-        if !role.is_empty() {
-            writeln!(f, "\n{role}")?;
-        }
-        if profile.read_only {
+        if let Some(profile) = self.profile {
             writeln!(
                 f,
-                "\nThis conversation is read-only: do not change files and do \
-                 not run commands that change anything."
+                "You are \"{}\", an agent the user set up in Helm. Follow this \
+                 role for the whole conversation.",
+                profile.name
+            )?;
+            let role = profile.instructions.trim();
+            if !role.is_empty() {
+                writeln!(f, "\n{role}")?;
+            }
+            if profile.read_only {
+                writeln!(
+                    f,
+                    "\nThis conversation is read-only: do not change files and \
+                     do not run commands that change anything."
+                )?;
+            }
+        }
+        if self.delegates {
+            writeln!(
+                f,
+                "\nYou can hand subtasks to other agents with the helm MCP \
+                 tools: agent_list shows whom, agent_dispatch hands one a \
+                 subtask and returns at once, and its result comes back to you \
+                 as a message after your turn. When the user @-mentions an \
+                 agent, find it with agent_list and delegate to it; do not \
+                 answer for it."
             )?;
         }
         Ok(())
     }
+}
+
+/// `options` with `agent_id`'s read-only settings on top when
+/// `read_only`; as they are for an agent without such settings.
+pub(crate) fn locked_options(
+    mut options: serde_json::Value,
+    agent_id: &str,
+    read_only: bool,
+) -> serde_json::Value {
+    if read_only
+        && let Some(adapter) = find_adapter(agent_id)
+        && let (Some(options), Some(serde_json::Value::Object(locked))) =
+            (options.as_object_mut(), adapter.read_only_options())
+    {
+        options.extend(locked);
+    }
+    options
 }
 
 /// Refuses `text` longer than `most` characters, or empty when `needed`.
@@ -206,14 +241,11 @@ impl Profiles {
                 profile.name
             )));
         }
-        let mut options = profile.options;
-        if profile.read_only
-            && let Some(adapter) = find_adapter(&profile.agent_id)
-            && let (Some(options), Some(serde_json::Value::Object(locked))) =
-                (options.as_object_mut(), adapter.read_only_options())
-        {
-            options.extend(locked);
-        }
+        let options = locked_options(
+            profile.options,
+            &profile.agent_id,
+            profile.read_only,
+        );
         tracing::info!(
             "starting a conversation as profile {} ({})",
             profile.id,

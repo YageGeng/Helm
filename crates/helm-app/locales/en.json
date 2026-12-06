@@ -363,5 +363,13 @@
   "置顶": "Pin",
   "角色指令": "Role instructions",
   "还没有智能体。新建一个，给它起名字、写好角色，以后用它开会话。": "No agents yet. Create one, give it a name and a role, then start conversations with it.",
-  "取消置顶": "Unpin"
+  "取消置顶": "Unpin",
+  "排队中": "Queued",
+  "委派：%{name}": "Delegated: %{name}",
+  "打开": "Open",
+  "委派结果": "Delegation results",
+  "%{name} · %{state}": "%{name} · %{state}",
+  "收起": "Collapse",
+  "展开": "Expand",
+  "返回 %{title}": "Back to %{title}"
 }

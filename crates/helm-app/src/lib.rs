@@ -705,7 +705,13 @@ impl Workspace {
                     )
                     .child(
                         text(move || {
-                            self.conversations.with(Vec::len).to_string()
+                            self.conversations
+                                .with(|all| {
+                                    all.iter()
+                                        .filter(|c| c.parent_id.is_none())
+                                        .count()
+                                })
+                                .to_string()
                         })
                         .text_size(px(BODY))
                         .text_color(token("text-muted"))
@@ -735,7 +741,11 @@ impl Workspace {
                         .pb(px(8.0))
                         .gap(px(2.0))
                         .child(when(
-                            move || self.conversations.with(Vec::is_empty),
+                            move || {
+                                self.conversations.with(|all| {
+                                    all.iter().all(|c| c.parent_id.is_some())
+                                })
+                            },
                             || {
                                 view().px(px(12.0)).py(px(8.0)).child(
                                     ui::empty_note(t!(
@@ -785,6 +795,7 @@ impl Workspace {
                                         .filter(|c| {
                                             c.project_id.as_ref()
                                                 == Some(&counted)
+                                                && c.parent_id.is_none()
                                         })
                                         .count()
                                 })
@@ -814,7 +825,10 @@ impl Workspace {
             move || {
                 self.conversations.with(|all| {
                     all.iter()
-                        .filter(|c| c.project_id == project_id)
+                        // Delegated children open from their parent.
+                        .filter(|c| {
+                            c.project_id == project_id && c.parent_id.is_none()
+                        })
                         .cloned()
                         .collect::<Vec<_>>()
                 })

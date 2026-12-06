@@ -75,7 +75,11 @@ impl Workspace {
     pub(crate) fn open_profile(self, profile: &AgentProfile) {
         let latest = self.conversations.with_untracked(|all| {
             all.iter()
-                .filter(|c| c.profile_id.as_ref() == Some(&profile.id))
+                // A subtask delegated to it is not a chat of its own.
+                .filter(|c| {
+                    c.profile_id.as_ref() == Some(&profile.id)
+                        && c.parent_id.is_none()
+                })
                 .max_by_key(|c| c.updated_at)
                 .map(|c| c.id.clone())
         });

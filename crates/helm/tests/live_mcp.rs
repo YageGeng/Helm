@@ -1,5 +1,5 @@
 //! The real `codex-acp` calling Helm's tools through `helm mcp`
-//! (`docs/specs/M5-agents.md` §2, step 5.4a).
+//! (`docs/specs/M5-agents.md` §2, steps 5.4a-5.4e).
 //!
 //! Needs the network (npx fetches the adapter) and a local Codex login.
 
@@ -10,9 +10,10 @@ use helm_core::CoreServer;
 use helm_daemon::Server;
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, CoreEvent, ListChatItems, ListTodos,
-    RespondPermission, RpcNotification, SaveProfile, SendMessage,
+    ClientKind, CoreEndpoint, CoreEvent, ListAgentCalls, ListChatItems,
+    ListTodos, RespondPermission, RpcNotification, SaveProfile, SendMessage,
 };
+use helm_protocol::delegation::{CallResult, CallState};
 use helm_protocol::model::{
     ChatContent, ConversationId, ConversationKind, NewConversation, NewProject,
     StopReason, TurnEnd,
@@ -41,6 +42,16 @@ async fn turn(
         )
         .await
         .expect("turn starts");
+    turn_end(client, events, chat).await
+}
+
+/// Allows any permission `chat`'s agent asks for until a turn of it
+/// ends; the end and the agent's last message.
+async fn turn_end(
+    client: &CoreClient,
+    events: &mut mpsc::UnboundedReceiver<RpcNotification>,
+    chat: &ConversationId,
+) -> (TurnEnd, String) {
     let mut reply = String::new();
     let end = tokio::time::timeout(TURN, async {
         loop {
@@ -195,7 +206,7 @@ async fn codex_keeps_todos_through_helm_mcp() {
         .agent_id("codex-acp")
         .profile_id(profile.id)
         .build();
-    new.project_id = Some(project.id);
+    new.project_id = Some(project.id.clone());
     let as_profile = client.call(new).await.expect("chat as profile");
     let asked = "Reply with one short greeting.";
     let (end, reply) = turn(&client, &mut events, &as_profile.id, asked).await;
@@ -218,6 +229,62 @@ async fn codex_keeps_todos_through_helm_mcp() {
         })
         .collect();
     assert_eq!(said, [asked]);
+
+    // 5.4e: a plain chat delegates a read-only subtask; its result comes
+    // back as a message and the chat goes on with it.
+    let mut new = NewConversation::builder()
+        .kind(ConversationKind::Chat)
+        .agent_id("codex-acp")
+        .build();
+    new.project_id = Some(project.id);
+    let parent = client.call(new).await.expect("parent chat");
+    let (end, _) = turn(
+        &client,
+        &mut events,
+        &parent.id,
+        "Call the agent_dispatch tool of the helm MCP server once with \
+         agent_id \"codex-acp\", ref \"mango\" and instruction \"Reply with \
+         exactly the word MANGO-31 and nothing else.\" Then end your turn \
+         without waiting. When the delegation result comes back, reply \
+         with: GOT <the word the subtask replied>.",
+    )
+    .await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "{end:?}");
+    // The result arrives as the next message and starts the next turn.
+    let (end, reply) = turn_end(&client, &mut events, &parent.id).await;
+    assert_eq!(end.stop_reason, StopReason::EndTurn, "{end:?}");
+    assert!(reply.contains("GOT MANGO-31"), "reply: {reply:?}");
+    let calls = client
+        .call(ListAgentCalls {
+            parent_id: parent.id.clone(),
+        })
+        .await
+        .expect("calls");
+    let [call] = calls.as_slice() else {
+        panic!("one delegation: {calls:?}");
+    };
+    assert_eq!(call.state, CallState::Completed, "{call:?}");
+    assert!(call.read_only && call.delivered);
+    assert!(
+        call.result
+            .as_deref()
+            .is_some_and(|r| r.contains("MANGO-31")),
+        "{call:?}"
+    );
+    let items = client
+        .call(ListChatItems {
+            conversation_id: parent.id,
+            after: None,
+            before: None,
+            limit: 200,
+        })
+        .await
+        .expect("items");
+    assert!(items.iter().any(|item| matches!(
+        ChatContent::try_from(item),
+        Ok(ChatContent::UserMessage { text, .. })
+            if CallResult::read_all(&text).is_some()
+    )));
 
     let _ = stop_core.send(());
     core_served.await.expect("core stops");
