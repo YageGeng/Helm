@@ -19,6 +19,7 @@ use crate::profile::{AgentProfile, ProfileId};
 use crate::schedule::{
     Schedule, ScheduleId, ScheduleRun, ScheduleSpec, ScheduleTarget,
 };
+use crate::team::{Team, TeamId, TeamMember, TeamRoster, TeamRun};
 use crate::todo::{ConversationTodos, NewTodoItem, TodoGroup};
 
 /// Version of the client ↔ core protocol; `system.hello` refuses others.
@@ -809,6 +810,12 @@ pub struct McpToolsets {
     /// `agent_list`, `agent_dispatch`, `agent_status`, `agent_cancel`.
     #[serde(default)]
     pub delegation: bool,
+    /// `team_roster`: the leader and the members of a team run.
+    #[serde(default)]
+    pub team: bool,
+    /// `team_dispatch` and `team_finish`: only the leader.
+    #[serde(default)]
+    pub team_lead: bool,
 }
 
 /// Params of `mcp.todo_list`: the calling conversation's to-dos.
@@ -971,6 +978,76 @@ pub struct AgentDispatch {
     pub read_only: Option<bool>,
 }
 
+/// Params of `team.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTeams {}
+
+/// Params of `team.save`: a new team without `id`, else the team to
+/// replace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TypedBuilder)]
+pub struct SaveTeam {
+    #[builder(default, setter(strip_option))]
+    #[serde(default)]
+    pub id: Option<TeamId>,
+    #[builder(setter(into))]
+    pub name: String,
+    #[builder(default, setter(into))]
+    #[serde(default)]
+    pub description: String,
+    #[builder(default, setter(into))]
+    #[serde(default)]
+    pub instructions: String,
+    pub leader: TeamMember,
+    pub members: Vec<TeamMember>,
+}
+
+/// Params of `team.archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveTeam {
+    pub id: TeamId,
+}
+
+/// Params of `team_run.get`: the run of a task's team, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetTeamRun {
+    pub task_id: crate::model::TaskId,
+}
+
+/// Params of `team_work.retry`: the user hands a failed work to its
+/// member again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryWork {
+    pub call_id: CallId,
+}
+
+/// Params of `mcp.team_roster`: the calling conversation's team, members
+/// and works.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpTeamRoster {}
+
+/// Params of `mcp.team_dispatch`: the leader hands a member a work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TeamDispatch {
+    /// The member's id, as team_roster lists it.
+    pub member_id: String,
+    /// What to do, 1-20000 characters: the member sees nothing else of
+    /// the task.
+    pub instruction: String,
+    /// The call id of a failed work this one tries again.
+    #[serde(default)]
+    pub retry_of: Option<String>,
+}
+
+/// Params of `mcp.team_finish`: the leader hands the task to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TeamFinish {
+    /// What the team did, for the user, 1-20000 characters.
+    pub summary: String,
+}
+
 /// Params of `mcp.agent_status`: the calling conversation's delegations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1076,6 +1153,14 @@ core_methods! {
     AgentDispatch => "mcp.agent_dispatch", AgentCall;
     McpAgentStatus => "mcp.agent_status", Vec<AgentCall>;
     McpCancelCall => "mcp.agent_cancel", AgentCall;
+    ListTeams => "team.list", Vec<Team>;
+    SaveTeam => "team.save", Team;
+    ArchiveTeam => "team.archive", Team;
+    GetTeamRun => "team_run.get", Option<TeamRun>;
+    RetryWork => "team_work.retry", AgentCall;
+    McpTeamRoster => "mcp.team_roster", TeamRoster;
+    TeamDispatch => "mcp.team_dispatch", AgentCall;
+    TeamFinish => "mcp.team_finish", TeamRun;
 }
 
 /// A notification the core sends, typed.
@@ -1136,6 +1221,12 @@ pub enum CoreEvent {
     /// A delegation was made or changed.
     #[serde(rename = "agent_call.changed")]
     AgentCallChanged(AgentCall),
+    /// A team was created, changed or archived.
+    #[serde(rename = "team.changed")]
+    TeamChanged(Team),
+    /// A team run started or changed state.
+    #[serde(rename = "team_run.changed")]
+    TeamRunChanged(TeamRun),
     /// A conversation's to-dos changed; every group it has.
     #[serde(rename = "todo.changed")]
     TodosChanged(ConversationTodos),

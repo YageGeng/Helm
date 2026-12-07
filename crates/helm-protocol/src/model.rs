@@ -193,7 +193,7 @@ pub struct NewConversation {
 }
 
 /// `{}`, the default of JSON object fields.
-fn empty_object() -> serde_json::Value {
+pub(crate) fn empty_object() -> serde_json::Value {
     serde_json::json!({})
 }
 
@@ -520,6 +520,9 @@ pub struct Task {
     /// The commit its worktree started from.
     #[builder(default)]
     pub start_commit: Option<String>,
+    /// The team that carries it out; its conversation is the leader.
+    #[builder(default)]
+    pub team_id: Option<crate::team::TeamId>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -538,6 +541,10 @@ pub struct NewTask {
     #[builder(default)]
     #[serde(default)]
     pub depends_on: Vec<TaskId>,
+    /// The team that carries it out (`docs/specs/M5-agents.md` §6).
+    #[builder(default)]
+    #[serde(default)]
+    pub team_id: Option<crate::team::TeamId>,
 }
 
 /// What an agent charged, as it reports it.

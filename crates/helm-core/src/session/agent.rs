@@ -570,23 +570,33 @@ impl AgentSession {
             }
             None => None,
         };
-        let delegates = Delegations::may_delegate(store, conversation)
-            .await
-            .map_err(|error| error.to_string())?;
-        if profile.is_none() && !delegates {
+        let team = match store.team_run_led_in(&conversation.id).await {
+            Ok(Some(run)) => store.team(&run.team_id).await,
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| error.to_string())?;
+        // A leader never delegates: no need to ask again.
+        let delegates = team.is_none()
+            && Delegations::may_delegate(store, conversation)
+                .await
+                .map_err(|error| error.to_string())?;
+        if profile.is_none() && !delegates && team.is_none() {
             return Ok(None);
         }
         tracing::info!(
-            "{} will brief its new session (profile: {}, delegates: {})",
+            "{} will brief its new session (profile: {}, delegates: {}, team: {})",
             conversation.id,
             profile
                 .as_ref()
                 .map_or("none", |profile| profile.name.as_str()),
-            delegates
+            delegates,
+            team.as_ref().map_or("none", |team| team.name.as_str())
         );
         let brief = Brief {
             profile: profile.as_ref(),
             delegates,
+            leads: team.as_ref(),
         };
         Ok(Some(brief.to_string()))
     }

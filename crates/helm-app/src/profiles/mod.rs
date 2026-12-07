@@ -3,9 +3,12 @@
 //! from them.
 
 mod editor;
+mod teams;
 
 use helm_protocol::core::{ArchiveProfile, ListProfiles, SaveProfile};
+use helm_protocol::delegation::AgentCall;
 use helm_protocol::profile::AgentProfile;
+use helm_protocol::team::{Team, TeamRun};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::t;
@@ -15,6 +18,7 @@ use crate::ui::{self, Tone};
 use crate::{BODY, Icon, SMALL, Workspace, token};
 
 pub(crate) use self::editor::ProfileDraft;
+use self::teams::TeamDraft;
 
 /// What the agents page holds.
 #[derive(Clone, Copy, TypedBuilder)]
@@ -28,6 +32,21 @@ pub(crate) struct MyAgents {
     /// Why the last request failed.
     #[builder(default = signal(None))]
     notice: Signal<Option<String>>,
+    /// The page shows the teams instead of the profiles.
+    #[builder(default = signal(false))]
+    teams_tab: Signal<bool>,
+    /// Every team in use, by name.
+    #[builder(default = signal(Vec::new()))]
+    pub(crate) teams: Signal<Vec<Team>>,
+    /// The team being written, while its editor is open.
+    #[builder(default = signal(None))]
+    team_editor: Signal<Option<TeamDraft>>,
+    /// The team run of the task page's task, if it has one.
+    #[builder(default = signal(None))]
+    run: Signal<Option<TeamRun>>,
+    /// That run's works, oldest first.
+    #[builder(default = signal(Vec::new()))]
+    works: Signal<Vec<AgentCall>>,
 }
 
 impl Workspace {
@@ -122,12 +141,29 @@ impl Workspace {
                 t!("智能体"),
                 t!("保存常用的角色和设置，用它们开始会话"),
                 ui::button(
-                    t!("新建智能体"),
+                    move || {
+                        SharedString::from(if my_agents.teams_tab.get() {
+                            t!("新建团队")
+                        } else {
+                            t!("新建智能体")
+                        })
+                    },
                     Some(Icon::Plus),
                     Tone::Primary,
-                    move || self.open_profile_editor(None),
+                    move || {
+                        if my_agents.teams_tab.get_untracked() {
+                            self.open_team_editor(None);
+                        } else {
+                            self.open_profile_editor(None);
+                        }
+                    },
                 ),
             ))
+            .child(view().flex_row().child(ui::segmented(
+                &[(false, "智能体"), (true, "团队")],
+                move || my_agents.teams_tab.get(),
+                move |teams| my_agents.teams_tab.set(teams),
+            )))
             .child(when(
                 move || {
                     my_agents.notice.with(Option::is_some)
@@ -140,24 +176,37 @@ impl Workspace {
                 },
             ))
             .child(when(
-                move || my_agents.profiles.with(Vec::is_empty),
+                move || my_agents.teams_tab.get(),
+                move || self.teams_tab(),
+            ))
+            .child(when(
+                move || {
+                    !my_agents.teams_tab.get()
+                        && my_agents.profiles.with(Vec::is_empty)
+                },
                 || {
                     ui::empty_note(t!(
                         "还没有智能体。新建一个，给它起名字、写好角色，以后用它开会话。"
                     ))
                 },
             ))
-            .child(
-                scroll().flex_1().child(
-                    view().pb(px(24.0)).flex_row().flex_wrap().gap(px(12.0)).child(
-                        each(
-                            move || my_agents.profiles.get(),
-                            |profile| profile.id.clone(),
-                            move |profile, _| self.profile_card(profile),
-                        ),
-                    ),
-                ),
-            )
+            .child(when(
+                move || !my_agents.teams_tab.get(),
+                move || {
+                    scroll().flex_1().child(
+                        view()
+                            .pb(px(24.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .child(each(
+                                move || my_agents.profiles.get(),
+                                |profile| profile.id.clone(),
+                                move |profile, _| self.profile_card(profile),
+                            )),
+                    )
+                },
+            ))
             .child(when(
                 move || my_agents.editor.with(Option::is_some),
                 move || self.profile_editor(),

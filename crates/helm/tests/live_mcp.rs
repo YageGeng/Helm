@@ -1,5 +1,5 @@
 //! The real `codex-acp` calling Helm's tools through `helm mcp`
-//! (`docs/specs/M5-agents.md` §2, steps 5.4a-5.4e).
+//! (`docs/specs/M5-agents.md` §2, steps 5.4a-5.4f).
 //!
 //! Needs the network (npx fetches the adapter) and a local Codex login.
 
@@ -10,20 +10,24 @@ use helm_core::CoreServer;
 use helm_daemon::Server;
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, CoreEvent, ListAgentCalls, ListChatItems,
-    ListTodos, RespondPermission, RpcNotification, SaveProfile, SendMessage,
+    ClientKind, CoreEndpoint, CoreEvent, GetTeamRun, ListAgentCalls,
+    ListChatItems, ListTodos, RespondPermission, RpcNotification, SaveProfile,
+    SaveTeam, SendMessage, StartMode, StartTask,
 };
 use helm_protocol::delegation::{CallResult, CallState};
 use helm_protocol::model::{
     ChatContent, ConversationId, ConversationKind, NewConversation, NewProject,
-    StopReason, TurnEnd,
+    NewTask, StopReason, TaskId, TaskStatus, TurnEnd,
 };
+use helm_protocol::team::{TeamMember, TeamRunState};
 use helm_protocol::todo::TodoOwner;
 use helm_store::Store;
 use tokio::sync::{mpsc, oneshot};
 
 /// Longest the turn may take.
 const TURN: Duration = Duration::from_secs(240);
+/// Longest a team may take to carry out its task.
+const TEAM_TASK: Duration = Duration::from_secs(900);
 
 /// Sends `text` to `chat`, allows any permission the agent asks for and
 /// waits for the turn's end; the end and the agent's last message.
@@ -91,6 +95,67 @@ async fn turn_end(
     .await
     .expect("the turn ended in time");
     (end, reply)
+}
+
+/// Allows any permission any agent asks for until task `task` waits for
+/// review.
+async fn until_review(
+    client: &CoreClient,
+    events: &mut mpsc::UnboundedReceiver<RpcNotification>,
+    task: &TaskId,
+) {
+    tokio::time::timeout(TEAM_TASK, async {
+        loop {
+            let notification = events.recv().await.expect("core connected");
+            match CoreEvent::try_from(notification) {
+                Ok(CoreEvent::TaskChanged(changed))
+                    if changed.id == *task
+                        && changed.status == TaskStatus::Review =>
+                {
+                    return;
+                }
+                Ok(CoreEvent::ChatItem(item)) => {
+                    let Ok(ChatContent::Permission(asked)) =
+                        ChatContent::try_from(&item)
+                    else {
+                        continue;
+                    };
+                    if asked.outcome.is_some() {
+                        continue;
+                    }
+                    let allow = asked
+                        .options
+                        .iter()
+                        .find(|option| option.kind.starts_with("allow"))
+                        .expect("an allow option");
+                    client
+                        .call(RespondPermission {
+                            conversation_id: item.conversation_id.clone(),
+                            request_id: asked.request_id.clone(),
+                            option_id: Some(allow.option_id.clone()),
+                        })
+                        .await
+                        .expect("answered");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the team finished in time");
+}
+
+/// A codex team member called `name`, doing `role`.
+fn member(name: &str, role: &str, read_only: bool) -> TeamMember {
+    TeamMember {
+        id: String::new(),
+        name: name.to_owned(),
+        profile_id: None,
+        agent_id: "codex-acp".to_owned(),
+        options: serde_json::json!({}),
+        role: role.to_owned(),
+        read_only,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,6 +350,113 @@ async fn codex_keeps_todos_through_helm_mcp() {
         Ok(ChatContent::UserMessage { text, .. })
             if CallResult::read_all(&text).is_some()
     )));
+
+    // 5.4f: a team carries out a task in its worktree: the leader hands
+    // the writer the change and the checker the check, then finishes.
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    std::fs::write(repo.join("README.md"), "team test\n").expect("readme");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "start",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+    let repo_project = client
+        .call(NewProject {
+            path: repo,
+            name: "repo".into(),
+            color: None,
+        })
+        .await
+        .expect("project");
+    let team = client
+        .call(
+            SaveTeam::builder()
+                .name("Pair")
+                .instructions("Keep every change as small as asked.")
+                .leader(member("Lead", "plans and hands out work", true))
+                .members(vec![
+                    member("Writer", "creates and edits files", false),
+                    member("Checker", "reads files and confirms them", true),
+                ])
+                .build(),
+        )
+        .await
+        .expect("team saved");
+    let task = client
+        .call(
+            NewTask::builder()
+                .project_id(repo_project.id)
+                .title("Add team.txt")
+                .body(
+                    "Create a file team.txt in the repository root whose only \
+                     content is the line TEAM-OK. Hand the Writer the change, \
+                     then hand the Checker a check that team.txt holds \
+                     exactly TEAM-OK, then call team_finish.",
+                )
+                .agent_id("codex-acp")
+                .team_id(Some(team.id.clone()))
+                .build(),
+        )
+        .await
+        .expect("task");
+    client
+        .call(StartTask {
+            id: task.id.clone(),
+            mode: StartMode::Direct,
+        })
+        .await
+        .expect("task starts");
+    until_review(&client, &mut events, &task.id).await;
+    let run = client
+        .call(GetTeamRun {
+            task_id: task.id.clone(),
+        })
+        .await
+        .expect("run")
+        .expect("the task has a run");
+    assert_eq!(run.state, TeamRunState::Review, "{run:?}");
+    assert!(run.summary.is_some());
+    let works = client
+        .call(ListAgentCalls {
+            parent_id: run.conversation_id.clone(),
+        })
+        .await
+        .expect("works");
+    let done = |name: &str| {
+        works.iter().any(|work| {
+            work.call_ref.starts_with(name)
+                && work.state == CallState::Completed
+        })
+    };
+    assert!(done("Writer") && done("Checker"), "{works:?}");
+    let store = Store::open(&paths.database()).await.expect("store");
+    let leader = store
+        .conversation(&run.conversation_id)
+        .await
+        .expect("read")
+        .expect("the leader");
+    let worktree = leader.worktree.expect("a worktree");
+    let written = std::fs::read_to_string(
+        std::path::Path::new(&worktree).join("team.txt"),
+    )
+    .expect("the writer made team.txt");
+    assert_eq!(written.trim(), "TEAM-OK");
 
     let _ = stop_core.send(());
     core_served.await.expect("core stops");

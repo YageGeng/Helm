@@ -34,6 +34,7 @@ pub mod delegation;
 pub mod model;
 pub mod profile;
 pub mod schedule;
+pub mod team;
 pub mod todo;
 
 use std::path::{Path, PathBuf};

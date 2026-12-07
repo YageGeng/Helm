@@ -3,6 +3,8 @@
 use helm_protocol::delegation::{AgentCall, CallId, CallState};
 use helm_protocol::model::ConversationId;
 
+use sqlx::types::Json;
+
 use crate::{Store, StoreError, logged, now_ms};
 
 impl Store {
@@ -16,9 +18,10 @@ impl Store {
             sqlx::query_as(
                 "INSERT INTO agent_calls
                      (id, parent_id, conversation_id, profile_id, agent_id,
-                      instruction, ref, read_only, state, result, error,
-                      delivered, created_at, ended_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      options, member_id, retry_of, preamble, instruction,
+                      ref, read_only, state, result, error, delivered,
+                      created_at, ended_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  RETURNING *",
             )
             .bind(&call.id)
@@ -26,6 +29,10 @@ impl Store {
             .bind(&call.conversation_id)
             .bind(&call.profile_id)
             .bind(&call.agent_id)
+            .bind(Json(&call.options))
+            .bind(&call.member_id)
+            .bind(&call.retry_of)
+            .bind(&call.preamble)
             .bind(&call.instruction)
             .bind(&call.call_ref)
             .bind(call.read_only)

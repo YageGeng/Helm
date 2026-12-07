@@ -10,6 +10,7 @@ mod profile;
 mod project;
 mod schedule;
 mod task;
+mod team;
 mod todo;
 mod usage;
 

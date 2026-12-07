@@ -357,6 +357,7 @@ impl Workspace {
                     self.load_tasks().await;
                     self.load_schedules().await;
                     self.load_profiles().await;
+                    self.load_teams().await;
                     self.load_accounts().await;
                 }
                 Err(error) => {

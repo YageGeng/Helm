@@ -20,7 +20,7 @@ use helm_protocol::profile::{AgentProfile, ProfileId};
 use helm_store::{Store, StoreError, now_ms};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
-use crate::profiles::locked_options;
+use crate::profiles::{checked, locked_options};
 use crate::session::Sessions;
 
 /// Whether `conversation`'s agent is kept from changing files, by its
@@ -45,12 +45,15 @@ struct Subtask<'a>(&'a AgentCall);
 
 impl fmt::Display for Subtask<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "This is a subtask another agent delegated to you. Do it and \
-             answer with concrete results, the evidence for them and how \
-             you checked them. Do not delegate it further."
-        )?;
+        match &self.0.preamble {
+            Some(preamble) => writeln!(f, "{preamble}")?,
+            None => writeln!(
+                f,
+                "This is a subtask another agent delegated to you. Do it \
+                 and answer with concrete results, the evidence for them and \
+                 how you checked them. Do not delegate it further."
+            )?,
+        }
         if self.0.read_only {
             writeln!(
                 f,
@@ -82,35 +85,29 @@ impl fmt::Display for Results<'_> {
 /// The queued calls of one parent that may start now, oldest first:
 /// read-only ones always; one writing call, and only while the parent is
 /// idle and no other writes, so one agent at a time changes the folder.
+/// A team member does one work at a time.
 fn startable(calls: Vec<AgentCall>, parent_busy: bool) -> Vec<AgentCall> {
-    let mut writing = parent_busy
-        || calls
-            .iter()
-            .any(|call| call.state == CallState::Running && !call.read_only);
+    let running = || calls.iter().filter(|c| c.state == CallState::Running);
+    let mut writing = parent_busy || running().any(|call| !call.read_only);
+    let mut working: Vec<String> = running()
+        .filter_map(|call| call.member_id.clone())
+        .collect();
     calls
         .into_iter()
         .filter(|call| call.state == CallState::Queued)
         .filter(|call| {
-            if call.read_only {
-                return true;
+            let member_busy = call
+                .member_id
+                .as_ref()
+                .is_some_and(|member| working.contains(member));
+            if member_busy || (!call.read_only && writing) {
+                return false;
             }
-            let free = !writing;
-            writing = true;
-            free
+            writing |= !call.read_only;
+            working.extend(call.member_id.clone());
+            true
         })
         .collect()
-}
-
-/// `text` trimmed, refused unless it has 1 to `most` characters.
-fn bounded(text: &str, most: usize, what: &str) -> Result<String, RpcError> {
-    let text = text.trim();
-    let count = text.chars().count();
-    if count == 0 || count > most {
-        return Err(RpcError::refused(format!(
-            "{what} must have 1 to {most} characters"
-        )));
-    }
-    Ok(text.to_owned())
 }
 
 impl Delegations {
@@ -131,7 +128,7 @@ impl Delegations {
 
     /// Whether `conversation` may delegate (§5.1): only one level, so
     /// not a child, nor a discussion, nor what a schedule started, nor an
-    /// archived one.
+    /// archived one, nor a team's leader.
     pub(crate) async fn may_delegate(
         store: &Store,
         conversation: &Conversation,
@@ -140,6 +137,10 @@ impl Delegations {
             || conversation.archived_at.is_some()
             || conversation.kind == ConversationKind::Discussion
         {
+            return Ok(false);
+        }
+        // A team's leader hands out work with the team tools instead.
+        if store.team_run_led_in(&conversation.id).await?.is_some() {
             return Ok(false);
         }
         Ok(!store.conversation_scheduled(&conversation.id).await?)
@@ -303,12 +304,13 @@ impl Delegations {
         dispatch: AgentDispatch,
     ) -> Result<AgentCall, RpcError> {
         let parent = self.parent(parent_id).await?;
-        let instruction = bounded(
+        let instruction = checked(
             &dispatch.instruction,
             MAX_CALL_INSTRUCTION,
+            true,
             "instruction",
         )?;
-        let call_ref = bounded(&dispatch.call_ref, MAX_CALL_REF, "ref")?;
+        let call_ref = checked(&dispatch.call_ref, MAX_CALL_REF, true, "ref")?;
         let profile_id = dispatch.profile_id.clone().map(ProfileId);
         let _gate = self.gate.lock().await;
         if let Some(earlier) =
@@ -338,7 +340,7 @@ impl Delegations {
             );
             return Ok(earlier);
         }
-        let (agent_id, read_only) =
+        let (agent_id, options, read_only) =
             self.target(&parent, &dispatch, profile_id.as_ref()).await?;
         let open = self
             .store
@@ -360,28 +362,65 @@ impl Delegations {
         let call = AgentCall::builder()
             .parent_id(parent_id.clone())
             .profile_id(profile_id)
+            .options(locked_options(options, &agent_id, read_only))
             .agent_id(agent_id)
             .instruction(instruction)
             .call_ref(call_ref)
             .read_only(read_only)
             .created_at(now_ms())
             .build();
+        self.record(call).await
+    }
+
+    /// Hands team member `member` `call` (§6.2): named `{member} #n`, the
+    /// leader's n-th work, under the gate so two at once never share a
+    /// name; refused past the open cap; started when its member and, for
+    /// writing, the folder are free.
+    pub(crate) async fn hand_out(
+        &self,
+        mut call: AgentCall,
+        member: &str,
+    ) -> Result<AgentCall, RpcError> {
+        let _gate = self.gate.lock().await;
+        let calls = self.store.agent_calls(&call.parent_id).await?;
+        let open = calls.iter().filter(|c| !c.state.is_ended()).count();
+        if open >= MAX_OPEN_CALLS {
+            tracing::warn!(
+                "{} has {} works open; refused another",
+                call.parent_id,
+                open
+            );
+            return Err(RpcError::refused(format!(
+                "at most {MAX_OPEN_CALLS} works may be open at once"
+            )));
+        }
+        call.call_ref = format!("{member} #{}", calls.len() + 1);
+        let call = self.record(call).await?;
+        self.start_ready(&call.parent_id).await;
+        Ok(self.store.agent_call(&call.id).await?.unwrap_or(call))
+    }
+
+    /// Writes `call`; a plain read-only one starts at once, the rest wait
+    /// for [`startable`]. The caller holds the gate.
+    async fn record(&self, call: AgentCall) -> Result<AgentCall, RpcError> {
         let call = self.store.insert_call(&call).await?;
         tracing::info!(
-            "{} delegated {} to {} (read-only: {})",
-            parent_id,
+            "{} delegated {} to {} (read-only: {}, member: {:?})",
+            call.parent_id,
             call.id,
             call.agent_id,
-            call.read_only
+            call.read_only,
+            call.member_id
         );
         self.tell(&call);
-        if call.read_only {
+        if call.read_only && call.member_id.is_none() {
             return self.start(call).await;
         }
         Ok(call)
     }
 
-    /// The agent `dispatch` goes to and whether it is read-only: one of
+    /// The agent `dispatch` goes to, the settings its child starts with
+    /// and whether it is read-only: one of
     /// the parent's allowed targets; read-only when the parent, the
     /// profile or the call is.
     async fn target(
@@ -389,7 +428,7 @@ impl Delegations {
         parent: &Conversation,
         dispatch: &AgentDispatch,
         profile_id: Option<&ProfileId>,
-    ) -> Result<(String, bool), RpcError> {
+    ) -> Result<(String, serde_json::Value, bool), RpcError> {
         let (profiles, plain_agents) = self.allowed(parent).await?;
         let parent_read_only = read_only(parent);
         match (profile_id, &dispatch.agent_id) {
@@ -406,7 +445,7 @@ impl Delegations {
                 let read_only = parent_read_only
                     || profile.read_only
                     || dispatch.read_only.unwrap_or(false);
-                Ok((profile.agent_id, read_only))
+                Ok((profile.agent_id, profile.options, read_only))
             }
             (None, Some(agent_id)) => {
                 let known = find_adapter(agent_id)
@@ -419,7 +458,7 @@ impl Delegations {
                 }
                 let read_only =
                     parent_read_only || dispatch.read_only.unwrap_or(true);
-                Ok((agent_id.clone(), read_only))
+                Ok((agent_id.clone(), serde_json::json!({}), read_only))
             }
             _ => Err(RpcError::refused(
                 "give exactly one of profile_id and agent_id",
@@ -431,13 +470,6 @@ impl Delegations {
     /// from a task of its own: the agent may take a while to start.
     async fn start(&self, call: AgentCall) -> Result<AgentCall, RpcError> {
         let parent = self.store.existing_conversation(&call.parent_id).await?;
-        let options = match &call.profile_id {
-            Some(id) => self.store.profile(id).await?.map_or_else(
-                || serde_json::json!({}),
-                |profile| profile.options,
-            ),
-            None => serde_json::json!({}),
-        };
         let title: String = call
             .instruction
             .lines()
@@ -451,7 +483,7 @@ impl Delegations {
             .agent_id(call.agent_id.clone())
             .parent_id(parent.id.clone())
             .title(title)
-            .options(locked_options(options, &call.agent_id, call.read_only))
+            .options(call.options.clone())
             .build();
         new.project_id = parent.project_id.clone();
         new.profile_id = call.profile_id.clone();
@@ -512,6 +544,12 @@ impl Delegations {
     /// once, a writing one when the parent is idle and no other writes.
     async fn pump(&self, parent_id: &ConversationId) {
         let _gate = self.gate.lock().await;
+        self.start_ready(parent_id).await;
+    }
+
+    /// Starts what [`startable`] lets of `parent_id`'s queued calls. The
+    /// caller holds the gate.
+    async fn start_ready(&self, parent_id: &ConversationId) {
         let ready = async {
             let calls = self.store.agent_calls(parent_id).await?;
             let busy = self
@@ -812,5 +850,33 @@ mod tests {
         let mut calls = queued();
         calls.push(call("r0", CallState::Running, true));
         assert_eq!(refs(calls, false), ["w1", "r1"]);
+    }
+
+    #[test]
+    fn a_member_does_one_work_at_a_time() {
+        let work = |call_ref: &str, state, read_only, member: &str| AgentCall {
+            member_id: Some(member.to_owned()),
+            ..call(call_ref, state, read_only)
+        };
+        // Its second work waits for its first, queued or running.
+        let calls = vec![
+            work("a1", CallState::Queued, true, "a"),
+            work("a2", CallState::Queued, true, "a"),
+            work("b1", CallState::Queued, true, "b"),
+        ];
+        assert_eq!(refs(calls, false), ["a1", "b1"]);
+        let calls = vec![
+            work("a1", CallState::Running, true, "a"),
+            work("a2", CallState::Queued, true, "a"),
+            work("b1", CallState::Queued, false, "b"),
+        ];
+        assert_eq!(refs(calls, false), ["b1"]);
+        // A member waiting its turn does not hold the folder for others.
+        let calls = vec![
+            work("a1", CallState::Running, true, "a"),
+            work("a2", CallState::Queued, false, "a"),
+            work("b1", CallState::Queued, false, "b"),
+        ];
+        assert_eq!(refs(calls, false), ["b1"]);
     }
 }

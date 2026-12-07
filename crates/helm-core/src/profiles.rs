@@ -10,8 +10,11 @@ use helm_protocol::profile::{
     AgentProfile, MAX_PROFILE_DESCRIPTION, MAX_PROFILE_INSTRUCTIONS,
     MAX_PROFILE_NAME, ProfileId,
 };
+use helm_protocol::team::Team;
 use helm_store::{Store, now_ms};
 use tokio::sync::{Mutex, broadcast};
+
+use crate::teams::Lead;
 
 /// Reads, checks and saves profiles, one save at a time.
 pub(crate) struct Profiles {
@@ -30,6 +33,8 @@ pub(crate) struct Brief<'a> {
     pub(crate) profile: Option<&'a AgentProfile>,
     /// It may delegate (§5.1).
     pub(crate) delegates: bool,
+    /// It leads this team's run on its task (§6.2).
+    pub(crate) leads: Option<&'a Team>,
 }
 
 impl fmt::Display for Brief<'_> {
@@ -64,6 +69,9 @@ impl fmt::Display for Brief<'_> {
                  answer for it."
             )?;
         }
+        if let Some(team) = self.leads {
+            write!(f, "{}", Lead(team))?;
+        }
         Ok(())
     }
 }
@@ -85,8 +93,9 @@ pub(crate) fn locked_options(
     options
 }
 
-/// Refuses `text` longer than `most` characters, or empty when `needed`.
-fn checked(
+/// `text` trimmed; refused when longer than `most` characters, or empty
+/// when `needed`.
+pub(crate) fn checked(
     text: &str,
     most: usize,
     needed: bool,

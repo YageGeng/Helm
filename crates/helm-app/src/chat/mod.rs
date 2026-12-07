@@ -20,6 +20,8 @@ use nsh_core::t;
 use tokio::sync::mpsc;
 use typed_builder::TypedBuilder;
 
+pub(crate) use self::delegation::state_label;
+
 use crate::accounts::Wait;
 use crate::images::PendingImage;
 use crate::ui::Tone;
@@ -376,10 +378,13 @@ impl Workspace {
             CoreEvent::TodosChanged(todos) => self.todos_changed(todos),
             CoreEvent::ProfileChanged(profile) => self.profile_changed(profile),
             CoreEvent::AgentCallChanged(call) => {
+                self.team_work_changed(&call);
                 for pane in self.showing(&call.parent_id) {
                     pane.call_changed(call.clone());
                 }
             }
+            CoreEvent::TeamChanged(team) => self.team_changed(team),
+            CoreEvent::TeamRunChanged(run) => self.team_run_changed(run),
         }
     }
 }

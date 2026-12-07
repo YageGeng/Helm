@@ -10,9 +10,11 @@ use helm_protocol::HelmPaths;
 use helm_protocol::core::{
     AddTodos, AgentDispatch, ClientKind, CommandOutput, CoreEndpoint,
     CoreMethod, McpAgentStatus, McpCancelCall, McpCheckTodo, McpListAgents,
-    McpListTodos, McpTools, ReadCommand, RunCommand, StopCommand, TodoCheck,
+    McpListTodos, McpTeamRoster, McpTools, ReadCommand, RunCommand,
+    StopCommand, TeamDispatch, TeamFinish, TodoCheck,
 };
 use helm_protocol::delegation::{AgentCall, CallState, CallTarget};
+use helm_protocol::team::{TeamRoster, TeamRunState};
 use helm_protocol::todo::{TodoGroup, TodoOwner};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -134,6 +136,36 @@ impl fmt::Display for CallText<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// A team run as its leader and members read it.
+struct RosterText<'a>(&'a TeamRoster);
+
+impl fmt::Display for RosterText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let TeamRoster { team, run, works } = self.0;
+        let state = match run.state {
+            TeamRunState::Running => "running",
+            TeamRunState::Review => "finished, waiting for the user",
+            TeamRunState::Cancelled => "cancelled",
+        };
+        writeln!(f, "# Team {} ({state})", team.name)?;
+        writeln!(f, "Leader: {}", team.leader.name)?;
+        for member in &team.members {
+            let mode = if member.read_only {
+                "read-only"
+            } else {
+                "can write"
+            };
+            writeln!(
+                f,
+                "- member_id {}: {}, {mode}: {}",
+                member.id, member.name, member.role
+            )?;
+        }
+        writeln!(f, "\n# Works")?;
+        write!(f, "{}", CallText(works))
     }
 }
 
@@ -278,6 +310,46 @@ impl HelmTools {
     }
 
     #[tool(
+        description = "Show the team this conversation works in: its leader, its members with their member_id and role, and every work handed out so far with its state and result.",
+        annotations(read_only_hint = true)
+    )]
+    async fn team_roster(&self) -> CallToolResult {
+        self.answer(McpTeamRoster {}, |roster| RosterText(&roster).to_string())
+            .await
+    }
+
+    #[tool(
+        description = "As the team's leader, hand a member a work. Returns at once; the member does one work at a time and only one member writes at a time, and the result comes back to you as a message after your turn ends. Give the member everything it needs in the instruction: it sees nothing else of the task. To try a failed work again, pass its call id as retry_of.",
+        annotations(read_only_hint = false)
+    )]
+    async fn team_dispatch(
+        &self,
+        Parameters(dispatch): Parameters<TeamDispatch>,
+    ) -> CallToolResult {
+        self.answer(dispatch, |call| {
+            format!(
+                "handed out as call {} ({}, {:?}); the result comes back after your turn",
+                call.id, call.call_ref, call.state
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "As the team's leader, hand the finished task to the user for review, with a summary of what the team did. Refused while a work is queued or running, or a failed one was not tried again.",
+        annotations(read_only_hint = false)
+    )]
+    async fn team_finish(
+        &self,
+        Parameters(finish): Parameters<TeamFinish>,
+    ) -> CallToolResult {
+        self.answer(finish, |_| {
+            "the task is waiting for the user's review; you are done".to_owned()
+        })
+        .await
+    }
+
+    #[tool(
         description = "List this conversation's to-do groups for the user and for you, with their ids.",
         annotations(read_only_hint = true)
     )]
@@ -334,6 +406,14 @@ impl HelmTools {
                         "agent_status",
                         "agent_cancel",
                     ] {
+                        tools.tool_router.remove_route(name);
+                    }
+                }
+                if !sets.team {
+                    tools.tool_router.remove_route("team_roster");
+                }
+                if !sets.team_lead {
+                    for name in ["team_dispatch", "team_finish"] {
                         tools.tool_router.remove_route(name);
                     }
                 }

@@ -34,8 +34,8 @@ fn dispatched_ref(call: &ToolCallItem) -> Option<String> {
     call.raw_input.as_ref().and_then(find).map(str::to_owned)
 }
 
-/// What a delegation's state reads as.
-fn state_label(state: CallState) -> String {
+/// What a delegation's state, or a team work's, reads as.
+pub(crate) fn state_label(state: CallState) -> String {
     match state {
         CallState::Queued => t!("排队中"),
         CallState::Running => t!("进行中"),

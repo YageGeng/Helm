@@ -8,17 +8,20 @@ use blake2::{Blake2s256, Digest};
 use helm_client::{CoreClient, CoreClientError};
 use helm_core::CoreServer;
 use helm_daemon::Server;
+use helm_protocol::core::McpTeamRoster;
 use helm_protocol::core::{
     AgentDispatch, CancelAgentCall, ClientKind, CoreEndpoint, CoreEvent,
     ListAgentCalls, ListProjects, ListTodos, McpAgentStatus, McpCancelCall,
     McpListAgents, McpTools, McpToolsets, ReadCommand, RemoveTodo,
-    RpcNotification, RunCommand, SaveProfile,
+    RpcNotification, RunCommand, SaveProfile, SaveTeam, TeamDispatch,
+    TeamFinish,
 };
-use helm_protocol::delegation::{CallState, MAX_OPEN_CALLS};
+use helm_protocol::delegation::{CallId, CallState, MAX_OPEN_CALLS};
 use helm_protocol::model::{
-    Conversation, ConversationId, ConversationKind, NewConversation,
-    NewProject, ProjectId,
+    Conversation, ConversationId, ConversationKind, ConversationStatus,
+    NewConversation, NewProject, NewTask, ProjectId, TaskStatus,
 };
+use helm_protocol::team::{TeamMember, TeamRun, TeamRunState};
 use helm_protocol::{HOME_ENV, HelmPaths, MCP_TOKEN_ENV};
 use helm_store::Store;
 use serde_json::{Value, json};
@@ -374,6 +377,8 @@ async fn helm_mcp_serves_one_conversations_todos() {
             todos: false,
             commands: true,
             delegation: false,
+            team: false,
+            team_lead: false,
         }
     );
 
@@ -666,5 +671,199 @@ async fn delegations_are_one_level_deep_capped_and_deduplicated() {
         })
         .await
         .expect_err("no such call");
+    core.stop().await;
+}
+
+/// A codex team member called `name`, writing unless `read_only`.
+fn member(name: &str, read_only: bool) -> TeamMember {
+    TeamMember {
+        id: name.to_lowercase(),
+        name: name.to_owned(),
+        profile_id: None,
+        agent_id: "codex-acp".to_owned(),
+        options: json!({}),
+        role: format!("the {name}"),
+        read_only,
+    }
+}
+
+/// `leader` hands `member_id` a work, perhaps retrying `retry_of`.
+fn hand(member_id: &str, retry_of: Option<&CallId>) -> TeamDispatch {
+    TeamDispatch {
+        member_id: member_id.to_owned(),
+        instruction: "Change the file.".to_owned(),
+        retry_of: retry_of.map(|id| id.0.clone()),
+    }
+}
+
+#[tokio::test]
+async fn a_teams_leader_hands_out_work_and_finishes_once_it_is_done() {
+    let core = TestCore::start("team").await;
+    // Saved as §6.1 says: 2-5 members, one that writes, unique names.
+    let team = |members: Vec<TeamMember>| {
+        SaveTeam::builder()
+            .name("Crew")
+            .leader(member("Lead", false))
+            .members(members)
+            .build()
+    };
+    core.desktop
+        .call(team(vec![member("Coder", false)]))
+        .await
+        .expect_err("too few members");
+    core.desktop
+        .call(team(vec![member("A", true), member("B", true)]))
+        .await
+        .expect_err("no one writes");
+    core.desktop
+        .call(team(vec![member("Coder", false), member("coder", true)]))
+        .await
+        .expect_err("two members with one name");
+    let crew = core
+        .desktop
+        .call(team(vec![member("Coder", false), member("Reviewer", true)]))
+        .await
+        .expect("saved");
+    assert!(crew.leader.read_only, "the leader is made read-only");
+    core.desktop
+        .call(team(vec![member("X", false), member("Y", true)]))
+        .await
+        .expect_err("the name is taken");
+
+    // A task the team carries out, its run recorded as task.start does,
+    // without starting an agent.
+    let store = Store::open(&core.paths.database()).await.expect("store");
+    let project = store
+        .create_project(NewProject {
+            path: core.paths.home().to_path_buf(),
+            name: "p".into(),
+            color: None,
+        })
+        .await
+        .expect("project");
+    let task = store
+        .create_task(
+            NewTask::builder()
+                .project_id(project.id)
+                .title("Do it")
+                .agent_id("codex-acp")
+                .team_id(Some(crew.id.clone()))
+                .build(),
+        )
+        .await
+        .expect("task");
+    let leader = core.chat(None, None, json!({})).await;
+    let now = 1;
+    store
+        .insert_team_run(
+            &TeamRun::builder()
+                .task_id(task.id.clone())
+                .team_id(crew.id.clone())
+                .conversation_id(leader.id.clone())
+                .created_at(now)
+                .updated_at(now)
+                .build(),
+        )
+        .await
+        .expect("run");
+    // The leader thinks: a writing work waits for its turn to end, so no
+    // agent starts here.
+    store
+        .set_conversation_status(&leader.id, ConversationStatus::Running)
+        .await
+        .expect("busy");
+    let member_chat = core.chat(None, Some(leader.id.clone()), json!({})).await;
+    let as_leader = core.as_mcp(&leader.id).await;
+    let as_member = core.as_mcp(&member_chat.id).await;
+
+    // The leader leads instead of delegating; a member only reads the
+    // roster.
+    let sets = as_leader.call(McpTools {}).await.expect("sets");
+    assert!(sets.team && sets.team_lead && !sets.delegation);
+    let sets = as_member.call(McpTools {}).await.expect("sets");
+    assert!(sets.team && !sets.team_lead);
+    as_member
+        .call(hand("coder", None))
+        .await
+        .expect_err("only the leader hands out work");
+    as_leader
+        .call(hand("nobody", None))
+        .await
+        .expect_err("no such member");
+
+    // One work at a time per member: the second waits for the first.
+    let first = as_leader.call(hand("coder", None)).await.expect("handed");
+    let second = as_leader.call(hand("coder", None)).await.expect("handed");
+    assert_eq!(first.state, CallState::Queued);
+    assert_eq!(first.member_id.as_deref(), Some("coder"));
+    assert_eq!(
+        (first.call_ref.as_str(), second.call_ref.as_str()),
+        ("Coder #1", "Coder #2")
+    );
+    let roster = as_member.call(McpTeamRoster {}).await.expect("roster");
+    assert_eq!(roster.works.len(), 2);
+    // At most ten open at once, as for delegations; the writer's works
+    // only queue, so no agent starts.
+    let mut extra = Vec::new();
+    for _ in 2..MAX_OPEN_CALLS {
+        extra.push(
+            as_leader
+                .call(hand("coder", None))
+                .await
+                .expect("under the cap"),
+        );
+    }
+    as_leader
+        .call(hand("coder", None))
+        .await
+        .expect_err("over the cap");
+    for work in extra {
+        as_leader
+            .call(McpCancelCall {
+                call_id: work.id.0.clone(),
+            })
+            .await
+            .expect("cancelled");
+    }
+    assert_eq!(roster.team.id, crew.id);
+
+    // No finish while work is open, nor with a failed one not retried.
+    let finish = || TeamFinish {
+        summary: "Done.".to_owned(),
+    };
+    as_leader.call(finish()).await.expect_err("work is open");
+    store
+        .end_call(&first.id, CallState::Failed, (None, Some("broke")), true)
+        .await
+        .expect("failed");
+    as_leader
+        .call(McpCancelCall {
+            call_id: second.id.0.clone(),
+        })
+        .await
+        .expect("cancelled");
+    as_leader.call(finish()).await.expect_err("a failed work");
+    as_leader
+        .call(hand("reviewer", Some(&first.id)))
+        .await
+        .expect_err("another member's work");
+    let retry = as_leader
+        .call(hand("coder", Some(&first.id)))
+        .await
+        .expect("retried");
+    as_leader
+        .call(McpCancelCall {
+            call_id: retry.id.0.clone(),
+        })
+        .await
+        .expect("cancelled");
+
+    // Finished: the run and the task wait for the user's review.
+    let run = as_leader.call(finish()).await.expect("finished");
+    assert_eq!(run.state, TeamRunState::Review);
+    assert_eq!(run.summary.as_deref(), Some("Done."));
+    let task = store.existing_task(&task.id).await.expect("the task");
+    assert_eq!(task.status, TaskStatus::Review);
+    assert!(!as_leader.call(McpTools {}).await.expect("sets").team_lead);
     core.stop().await;
 }

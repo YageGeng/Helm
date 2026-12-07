@@ -6,6 +6,7 @@ use helm_protocol::core::{
     ReopenTask, StartMode, StartTask, SubmitTask,
 };
 use helm_protocol::model::{NewTask, ProjectId, Task, TaskId, TaskStatus};
+use helm_protocol::team::TeamId;
 use nsh_base::{input, text_view, theme};
 use nsh_core::LineHeight;
 use nsh_core::element::{AdaptiveColor, ImageSrc};
@@ -29,6 +30,9 @@ pub(crate) struct TaskDraft {
     agent_id: Option<String>,
     #[builder(default)]
     depends_on: Vec<TaskId>,
+    /// The team that carries it out instead of one agent.
+    #[builder(default)]
+    team_id: Option<TeamId>,
 }
 
 /// Something the user can do to a task, offered by its status.
@@ -639,6 +643,7 @@ impl Workspace {
                             .child(
                                 self.form_row("执行者", self.agent_choices()),
                             )
+                            .child(self.form_row("团队", self.team_choices()))
                             .child(self.form_row(
                                 "依赖任务",
                                 self.dependency_choices(),
@@ -732,6 +737,36 @@ impl Workspace {
         )
     }
 
+    /// The team pills of the dialog: a team leads the task with its
+    /// members; none, the executor works alone.
+    fn team_choices(self) -> impl IntoElement {
+        let draft = self.task_draft;
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(ui::chip(
+                t!("不用团队"),
+                move || draft.with(|d| d.team_id.is_none()),
+                move || draft.update(|d| d.team_id = None),
+            ))
+            .child(each(
+                move || self.my_agents.teams.get(),
+                |team| team.id.clone(),
+                move |team, _| {
+                    let team = team.get_untracked();
+                    let (id, chosen) = (team.id.clone(), team.id);
+                    ui::chip(
+                        team.name,
+                        move || {
+                            draft.with(|d| d.team_id.as_ref() == Some(&chosen))
+                        },
+                        move || draft.update(|d| d.team_id = Some(id.clone())),
+                    )
+                },
+            ))
+    }
+
     /// The dependency pills of the dialog: the chosen project's tasks.
     fn dependency_choices(self) -> impl IntoElement {
         let draft = self.task_draft;
@@ -815,6 +850,7 @@ impl Workspace {
             .body(draft.body)
             .agent_id(agent_id)
             .depends_on(draft.depends_on)
+            .team_id(draft.team_id)
             .build();
         // Closed before sending, so a second press cannot create it twice;
         // a refusal shows on the board and the draft stays for a retry.
@@ -849,6 +885,19 @@ impl Workspace {
     pub(crate) fn task_page(self) -> impl IntoElement {
         // Looked up once per change, shared by every part of the page.
         let open = computed(move || self.open_task());
+        // The team run is read again when the task or its start changes.
+        let started = computed(move || {
+            open.with(|task| {
+                task.as_ref()
+                    .map(|task| (task.id.clone(), task.conversation_id.clone()))
+            })
+        });
+        effect(move || {
+            started.with(|_| ());
+            if let Some(task) = open.get_untracked() {
+                self.load_team_run(&task);
+            }
+        });
         let shown = move |read: fn(Workspace, &Task) -> String| {
             move || {
                 open.with(|task| {
@@ -929,6 +978,7 @@ impl Workspace {
                                 )
                                 .child(self.task_actions(open))
                                 .child(self.task_notice_line())
+                                .child(self.team_run_section())
                                 .child(
                                     when(
                                         move || {
@@ -1018,6 +1068,17 @@ impl Workspace {
                                     }))
                                     .text_size(px(13.0))
                                     .into_element(),
+                                ))
+                                .child(when(
+                                    move || open.with(|task| task.as_ref().is_some_and(|task| task.team_id.is_some())),
+                                    move || {
+                                        prop(
+                                            "团队",
+                                            text(shown(|ws, task| ws.team_name(task)))
+                                                .text_size(px(13.0))
+                                                .into_element(),
+                                        )
+                                    },
                                 ))
                                 .child(prop(
                                     "依赖",

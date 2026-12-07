@@ -66,6 +66,24 @@ pub struct AgentCall {
     pub profile_id: Option<ProfileId>,
     /// The agent that runs it.
     pub agent_id: String,
+    /// Settings the child starts with: its profile's or its member's,
+    /// read-only ones on top when `read_only`.
+    #[builder(default = serde_json::json!({}))]
+    #[cfg_attr(feature = "sqlx", sqlx(json))]
+    pub options: serde_json::Value,
+    /// The team member it is a work of; `None` for a plain delegation.
+    #[builder(default)]
+    #[serde(default)]
+    pub member_id: Option<String>,
+    /// The failed work it tries again.
+    #[builder(default)]
+    #[serde(default)]
+    pub retry_of: Option<CallId>,
+    /// What the child is told before the instruction in place of the
+    /// plain subtask lead: a member's place in its team.
+    #[builder(default)]
+    #[serde(default)]
+    pub preamble: Option<String>,
     pub instruction: String,
     /// The parent's key against sending it twice; unique per parent.
     #[serde(rename = "ref")]
@@ -110,6 +128,9 @@ pub struct CallResult {
     pub call_id: CallId,
     #[serde(rename = "ref")]
     pub call_ref: String,
+    /// The team member that did it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
     pub state: CallState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -122,6 +143,7 @@ impl From<&AgentCall> for CallResult {
         Self {
             call_id: call.id.clone(),
             call_ref: call.call_ref.clone(),
+            member_id: call.member_id.clone(),
             state: call.state,
             result: call.result.clone(),
             error: call.error.clone(),

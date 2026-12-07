@@ -20,6 +20,7 @@ use tokio::sync::broadcast;
 use crate::files::ProjectFiles;
 use crate::git::{Repo, WorktreePlan};
 use crate::session::Sessions;
+use crate::teams::{Teams, led_by};
 
 /// The closing line of a task's first prompt, by mode (Antumi's wording).
 const PLAN_ENDING: &str = "请先阅读相关代码，有不清楚的地方先问我，然后给出实现计划；我确认之后再开始修改代码。";
@@ -61,29 +62,18 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Every task operation, with what they share.
+#[derive(typed_builder::TypedBuilder)]
 pub(crate) struct Tasks {
     paths: HelmPaths,
     store: Store,
     events: broadcast::Sender<CoreEvent>,
+    /// Runs the tasks' agents.
     sessions: Arc<Sessions>,
+    /// Runs the tasks a team carries out.
+    teams: Arc<Teams>,
 }
 
 impl Tasks {
-    /// Task operations on `store`, running agents through `sessions`.
-    pub(crate) fn new(
-        paths: HelmPaths,
-        store: Store,
-        events: broadcast::Sender<CoreEvent>,
-        sessions: Arc<Sessions>,
-    ) -> Self {
-        Self {
-            paths,
-            store,
-            events,
-            sessions,
-        }
-    }
-
     /// Tells clients `task` changed and returns it.
     fn changed(&self, task: Task) -> Task {
         let _ = self.events.send(CoreEvent::TaskChanged(task.clone()));
@@ -185,6 +175,7 @@ impl Tasks {
         }
         let task = self.store.set_task_status(&id, status).await?;
         self.stop_agent(&task).await;
+        self.teams.task_ended(&task).await;
         Ok(self.changed(task))
     }
 
@@ -234,6 +225,7 @@ impl Tasks {
             .set_task_status(&id, TaskStatus::Abandoned)
             .await?;
         self.stop_agent(&task).await;
+        self.teams.task_ended(&task).await;
         Ok(self.changed(task))
     }
 
@@ -300,6 +292,7 @@ impl Tasks {
                 return Err(RpcError::refused("依赖的任务还没完成"));
             }
         }
+        let team = self.teams.of_task(&task).await?;
 
         let plan = WorktreePlan::for_task(
             &task,
@@ -325,16 +318,22 @@ impl Tasks {
         })
         .await?;
 
+        let conversation = NewConversation::builder()
+            .kind(ConversationKind::Task)
+            .project_id(task.project_id.clone())
+            .agent_id(task.agent_id.clone())
+            .title(task.title.clone())
+            .build();
+        // A team's task runs as its leader.
+        let conversation = match &team {
+            Some(team) => led_by(team, conversation),
+            None => conversation,
+        };
         let started = self
             .store
             .start_task(
                 &id,
-                NewConversation::builder()
-                    .kind(ConversationKind::Task)
-                    .project_id(task.project_id.clone())
-                    .agent_id(task.agent_id.clone())
-                    .title(task.title.clone())
-                    .build(),
+                conversation,
                 &worktree.to_string_lossy(),
                 &branch,
                 &commit,
@@ -370,6 +369,11 @@ impl Tasks {
             worktree.display(),
             branch
         );
+        // Recorded before the first prompt, which briefs the leader on
+        // it, and before clients hear of the start and ask for it.
+        if let Some(team) = &team {
+            self.teams.begin(&task, team, &conversation.id).await?;
+        }
         let task = self.changed(task);
 
         let ending = match mode {

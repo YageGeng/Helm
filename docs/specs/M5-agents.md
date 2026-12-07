@@ -400,3 +400,27 @@ Antumi 还有一条规则：会话读过外部内容（浏览器、收件箱）�
   - `crates/helm/tests/mcp.rs` 的 `delegations_are_one_level_deep_capped_and_deduplicated`（不启动 agent）：子会话没有委派工具、调用被拒；`callable` 的限制，以及档案会话不能调用原样的 agent；同一个 `ref` 返回同一次委派，`ref` 相同但内容不同时拒绝；最多 10 个没结束的委派，取消一个后又能发起。
   - `live_mcp.rs` 第 4 段（真实 codex）：父会话委派一个只读子任务，结果送回后父会话回答 `GOT MANGO-31`；委派记录是已完成、只读、已送回。
   - 隔离的虚拟 KWin 窗口里用真实 codex 跑了一遍：`@` 列表、委派卡片、结果卡片的展开、打开子会话和返回。截图是 `screenshots/90-mentions.png` 到 `95-back.png`。
+
+**5.4f ✅（2026-12-06）**
+- 与 §6.1 的不同：成员的工作不另存 `works` JSON，直接用委派表 `agent_calls`，加 `member_id`、`retry_of`、`options`、`preamble` 四列。调度、送回、取消、重启恢复都沿用委派的逻辑。
+- 协议：`team.rs`（`Team`、`TeamMember`、`TeamRun`、`TeamRunState`、`TeamRoster`、上限常量）；用户的方法 `team.list` / `team.save` / `team.archive` / `team_run.get` / `team_work.retry`，事件 `team.changed` / `team_run.changed`；agent 的方法 `mcp.team_roster` / `mcp.team_dispatch` / `mcp.team_finish`；`McpToolsets` 加 `team`（队长和成员）、`team_lead`（只有进行中的队长）；`NewTask` / `Task` 加 `team_id`。
+- store：迁移 `0011_m5_teams.sql`：`teams`（没归档的名字不分大小写唯一）、`team_runs`（每个任务一条，重开后再开始会替换）、`tasks.team_id`、`agent_calls` 的四列。
+- core：`teams.rs`。
+  - 保存：2 到 5 个成员；至少一个能写；队长一律只读；名字和 id 在团队内唯一；只读成员要求 agent 有只读设置；成员用档案时 agent 跟档案走。
+  - 开始任务：团队的任务以队长身份开会话（队长的 agent、设置、档案，叠加只读设置），先记 `team_run` 再发第一条消息，所以队长第一次就能拿到团队说明（成员列表、协作方式、只协调不改文件、做完调 `team_finish`）。
+  - 派活：只有进行中的队长能派；工作就是队长的一次委派，带上成员的设置和「你是团队里的谁」的开场白，`ref` 是「成员名 #序号」，序号是队长的第几份工作，在委派的锁里取，两份同时派也不会重名；和委派一样最多 10 份没结束。`startable` 多了一条：每个成员同一时间只做一份工作，排队中的也算。只读成员的工作也要过这条规则，不再立刻开始。
+  - 队长不能用普通委派工具（`may_delegate` 对队长返回 false）。
+  - 完成：还有排队中或进行中的工作时拒绝；有失败且没被 `retry_of` 重试过的工作时拒绝；否则 run 进入 `review`，任务直接进入验收（队长在自己的回合里调用，不走 `task.submit` 的「回合结束后再提交」检查）。
+  - 重试：用户在任务页点「重试」，用原指令给同一成员派一份新工作，`retry_of` 指向失败的那份。
+  - 任务取消或标记完成：进行中的 run 记为取消，没结束的工作全部取消（算作队长取消，不再通知队长）。
+- app：智能体页加「智能体 / 团队」切换；团队卡片（名字、队长和成员、简介、编辑、归档）；团队编辑弹窗（名字、简介、协作方式、队长、2 到 5 个成员，每人可选档案或 agent、名字、职责、模式）；新建任务弹窗加「团队」一行；任务页右栏显示团队名，正文下方显示团队卡片：run 的状态、队长的总结、每份工作（成员 #序号、状态、指令第一行、打开、失败时重试）。
+- `shortcut:`
+  - spec 写的是任务面板里的「团队」标签页，现在放在任务页正文下方的卡片里，功能相同。
+  - 团队编辑弹窗不能给成员设置模型 / 思考强度，用档案的成员跟档案走，原样的 agent 用默认设置。
+  - 写的成员要等队长回合结束才开始（沿用委派「父会话忙时不启动写委派」的规则），虽然队长是只读的。实际流程里队长派完活就结束回合，影响不大。
+  - 成员 id 由 core 生成的随机串，队长在 `team_roster` 和团队说明里看到，读起来不友好。
+- 测试：
+  - `delegations.rs` 单元测试 `a_member_does_one_work_at_a_time`。
+  - `crates/helm/tests/mcp.rs` 的 `a_teams_leader_hands_out_work_and_finishes_once_it_is_done`（不启动 agent，队长标成忙，写的工作只排队）：保存时的各项校验、队长自动只读、工具集、成员不能派活、没有这个成员、同一成员的第二份工作排队、有未结束或失败未重试的工作时不能完成、不能用别的成员的工作做 `retry_of`、完成后 run 和任务都进入验收、队长的派活工具消失。
+  - `live_mcp.rs` 第 5 段（真实 codex）：队长 + 写手 + 检查员在任务 worktree 里建 `team.txt`；写手和检查员的工作都完成，run 进入验收、有总结，文件内容是 `TEAM-OK`。
+  - 隔离的虚拟 KWin 窗口里用真实 codex 跑了一遍（三个位置都显式选 Codex，团队卡片上确认后才开始任务）：团队编辑框、团队卡片、新建任务选团队、任务页的工作列表、交付验收、打开成员的会话。截图是 `screenshots/100-teams-empty.png` 到 `106-work-chat.png`。

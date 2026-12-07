@@ -12,6 +12,7 @@ mod quotas;
 mod scheduler;
 mod session;
 mod tasks;
+mod teams;
 mod terminals;
 mod todos;
 
@@ -40,10 +41,12 @@ use helm_protocol::core::{
     WriteTerminal,
 };
 use helm_protocol::core::{
-    AddTodos, AgentDispatch, ArchiveProfile, CancelAgentCall, CheckTodo,
-    ClientKind, ListAgentCalls, ListProfiles, ListTodos, McpAgentStatus,
-    McpCancelCall, McpCheckTodo, McpListAgents, McpListTodos, McpTools,
-    McpToolsets, ReadCommand, RemoveTodo, RunCommand, SaveProfile, StopCommand,
+    AddTodos, AgentDispatch, ArchiveProfile, ArchiveTeam, CancelAgentCall,
+    CheckTodo, ClientKind, GetTeamRun, ListAgentCalls, ListProfiles, ListTeams,
+    ListTodos, McpAgentStatus, McpCancelCall, McpCheckTodo, McpListAgents,
+    McpListTodos, McpTeamRoster, McpTools, McpToolsets, ReadCommand,
+    RemoveTodo, RetryWork, RunCommand, SaveProfile, SaveTeam, StopCommand,
+    TeamDispatch, TeamFinish,
 };
 use helm_protocol::core::{
     DeleteSchedule, ListScheduleRuns, ListSchedules, MarkScheduleSeen,
@@ -241,12 +244,18 @@ impl CoreServer {
         ));
         delegations.restore().await;
         let following = Arc::clone(&delegations).follow(ended_turns);
-        let tasks = tasks::Tasks::new(
-            self.paths.clone(),
+        let teams = Arc::new(teams::Teams::new(
             store.clone(),
             events.clone(),
-            Arc::clone(&sessions),
-        );
+            Arc::clone(&delegations),
+        ));
+        let tasks = tasks::Tasks::builder()
+            .paths(self.paths.clone())
+            .store(store.clone())
+            .events(events.clone())
+            .sessions(Arc::clone(&sessions))
+            .teams(Arc::clone(&teams))
+            .build();
         let terminals =
             terminals::Terminals::new(Arc::clone(&sessions), events.clone());
         let poller = quotas.poll();
@@ -274,6 +283,7 @@ impl CoreServer {
             todos: todos::Todos::new(store.clone(), events.clone()),
             profiles: profiles::Profiles::new(store.clone(), events.clone()),
             delegations,
+            teams,
             mcp,
             events,
             version: self.version,
@@ -351,6 +361,7 @@ struct CoreService {
     todos: todos::Todos,
     profiles: profiles::Profiles,
     delegations: Arc<delegations::Delegations>,
+    teams: Arc<teams::Teams>,
     /// Tells which conversation an MCP connection serves.
     mcp: Arc<mcp::McpKey>,
     /// What every connection forwards to its client.
@@ -854,6 +865,36 @@ impl CoreService {
                 })
                 .await
             }
+            ListTeams::NAME => {
+                self.handle(params, async |service, _: ListTeams| {
+                    service.teams.list().await
+                })
+                .await
+            }
+            SaveTeam::NAME => {
+                self.handle(params, async |service, save: SaveTeam| {
+                    service.teams.save(save).await
+                })
+                .await
+            }
+            ArchiveTeam::NAME => {
+                self.handle(params, async |service, archive: ArchiveTeam| {
+                    service.teams.archive(&archive.id).await
+                })
+                .await
+            }
+            GetTeamRun::NAME => {
+                self.handle(params, async |service, get: GetTeamRun| {
+                    service.teams.run_of_task(&get.task_id).await
+                })
+                .await
+            }
+            RetryWork::NAME => {
+                self.handle(params, async |service, retry: RetryWork| {
+                    service.teams.retry(&retry.call_id).await
+                })
+                .await
+            }
             ListAgentCalls::NAME => {
                 self.handle(params, async |service, list: ListAgentCalls| {
                     service.delegations.list(&list.parent_id).await
@@ -889,6 +930,8 @@ impl CoreService {
             todos: conversation.parent_id.is_none(),
             commands: !delegations::read_only(conversation),
             delegation: false,
+            team: false,
+            team_lead: false,
         }
     }
 
@@ -946,12 +989,16 @@ impl CoreService {
                 self.handle(params, async |service, _: McpTools| {
                     let conversation =
                         service.store.existing_conversation(id).await?;
+                    let (team, team_lead) =
+                        service.teams.toolsets(&conversation).await?;
                     Ok(McpToolsets {
                         delegation: delegations::Delegations::may_delegate(
                             &service.store,
                             &conversation,
                         )
                         .await?,
+                        team,
+                        team_lead,
                         ..Self::toolsets(&conversation)
                     })
                 })
@@ -1005,6 +1052,25 @@ impl CoreService {
             AgentDispatch::NAME => {
                 self.handle(params, async |service, dispatch: AgentDispatch| {
                     service.delegations.dispatch(id, dispatch).await
+                })
+                .await
+            }
+            // The team methods refuse who is not in a running team.
+            McpTeamRoster::NAME => {
+                self.handle(params, async |service, _: McpTeamRoster| {
+                    service.teams.roster(id).await
+                })
+                .await
+            }
+            TeamDispatch::NAME => {
+                self.handle(params, async |service, dispatch: TeamDispatch| {
+                    service.teams.dispatch(id, dispatch).await
+                })
+                .await
+            }
+            TeamFinish::NAME => {
+                self.handle(params, async |service, finish: TeamFinish| {
+                    service.teams.finish(id, finish).await
                 })
                 .await
             }

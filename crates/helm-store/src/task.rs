@@ -17,8 +17,8 @@ impl Store {
             sqlx::query_as(
                 "INSERT INTO tasks
                      (id, project_id, title, body, agent_id, depends_on,
-                      created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                      team_id, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  RETURNING *",
             )
             .bind(TaskId::random())
@@ -27,6 +27,7 @@ impl Store {
             .bind(&new.body)
             .bind(&new.agent_id)
             .bind(Json(&new.depends_on))
+            .bind(&new.team_id)
             .bind(now)
             .bind(now)
             .fetch_one(&self.pool)
