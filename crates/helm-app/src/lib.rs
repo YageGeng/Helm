@@ -16,6 +16,7 @@ mod listing;
 mod mentions;
 mod overview;
 mod palette;
+mod preferences;
 mod profiles;
 mod routines;
 mod search;
@@ -46,7 +47,8 @@ use typed_builder::TypedBuilder;
 use crate::chat::PAGE_READING;
 use crate::core_link::CoreLink;
 use crate::language::Language;
-use crate::palette::{AppearanceCycle, Palette};
+use crate::palette::Palette;
+use crate::preferences::UiChoice;
 
 /// Body text size (Antumi `--chat-font-size` default).
 const BODY: f32 = 14.0;
@@ -222,6 +224,15 @@ struct Workspace {
     appearance: Signal<Appearance>,
     #[builder(default = signal(Language::default()))]
     language: Signal<Language>,
+    /// The settings as the core keeps them.
+    #[builder(default = signal(Default::default()))]
+    settings: Signal<helm_protocol::settings::SettingsState>,
+    /// Why saving the settings failed.
+    #[builder(default = signal(None))]
+    settings_notice: Signal<Option<String>>,
+    /// The settings page's open section.
+    #[builder(default = signal(Default::default()))]
+    settings_section: Signal<preferences::SettingsSection>,
     #[builder(default = signal(CoreState::Connecting))]
     core: Signal<CoreState>,
     #[builder(default = signal(Vec::new()))]
@@ -358,6 +369,7 @@ impl Workspace {
                     ));
                     self.client.with(|slot| *slot = Some(Rc::new(client)));
                     self.listen(notifications);
+                    self.load_settings().await;
                     self.refresh().await;
                     self.load_agents().await;
                     self.load_tasks().await;
@@ -1075,25 +1087,21 @@ impl Workspace {
             .child(switch(
                 Box::new(move || self.language.get().label().to_owned()),
                 Box::new(move || {
-                    let next = self.language.get_untracked().next();
-                    next.apply();
-                    self.language.set(next);
+                    self.choose_language(self.language.get_untracked().next())
                 }),
             ))
             .child(switch(
                 Box::new(move || self.palette.get().label().to_owned()),
                 Box::new(move || {
-                    let next = self.palette.get_untracked().next();
-                    next.apply();
-                    self.palette.set(next);
+                    self.choose_palette(self.palette.get_untracked().next())
                 }),
             ))
             .child(switch(
-                Box::new(move || self.appearance.get().label().to_owned()),
+                Box::new(move || t!(self.appearance.get().label())),
                 Box::new(move || {
-                    let next = self.appearance.get_untracked().next();
-                    set_color_scheme(next);
-                    self.appearance.set(next);
+                    self.choose_appearance(
+                        self.appearance.get_untracked().next(),
+                    )
                 }),
             ))
     }

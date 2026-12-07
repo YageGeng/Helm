@@ -12,6 +12,7 @@ mod profiles;
 mod quotas;
 mod scheduler;
 mod session;
+mod settings;
 mod tasks;
 mod teams;
 mod terminals;
@@ -57,6 +58,7 @@ use helm_protocol::discussion::{GetDiscussion, NewDiscussion};
 use helm_protocol::model::{
     Conversation, ConversationId, NewConversation, NewProject, NewTask,
 };
+use helm_protocol::settings::{GetSettings, SetSettings};
 use helm_store::Store;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
@@ -222,6 +224,11 @@ impl CoreServer {
     /// `core.json`. Agent sessions start on their first message.
     pub async fn run(self, store: Store, shutdown: impl Future<Output = ()>) {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
+        let settings = settings::SettingsFile::load(
+            self.paths.config_file(),
+            events.clone(),
+        )
+        .await;
         let mcp = Arc::new(self.mcp);
         let (turn_ends, ended_turns) = mpsc::unbounded_channel();
         let quotas = Arc::new(quotas::Quotas::new(
@@ -292,6 +299,7 @@ impl CoreServer {
             delegations,
             teams,
             discussions,
+            settings,
             mcp,
             events,
             version: self.version,
@@ -371,6 +379,7 @@ struct CoreService {
     delegations: Arc<delegations::Delegations>,
     teams: Arc<teams::Teams>,
     discussions: Arc<discussions::Discussions>,
+    settings: settings::SettingsFile,
     /// Tells which conversation an MCP connection serves.
     mcp: Arc<mcp::McpKey>,
     /// What every connection forwards to its client.
@@ -506,6 +515,18 @@ impl CoreService {
             NewDiscussion::NAME => {
                 self.handle(params, async |service, new: NewDiscussion| {
                     service.discussions.create(new).await
+                })
+                .await
+            }
+            GetSettings::NAME => {
+                self.handle(params, async |service, _: GetSettings| {
+                    Ok(service.settings.get().await)
+                })
+                .await
+            }
+            SetSettings::NAME => {
+                self.handle(params, async |service, set: SetSettings| {
+                    service.settings.set(set).await
                 })
                 .await
             }

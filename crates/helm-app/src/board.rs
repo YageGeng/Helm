@@ -273,6 +273,13 @@ impl Workspace {
     /// created task empties it.
     pub(crate) fn open_task_form(self) {
         self.task_notice.set(None);
+        if self
+            .task_draft
+            .with_untracked(|draft| draft.agent_id.is_none())
+        {
+            let agent_id = self.default_agent();
+            self.task_draft.update(|draft| draft.agent_id = agent_id);
+        }
         self.task_form_open.set(true);
     }
 

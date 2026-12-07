@@ -35,6 +35,7 @@ pub mod discussion;
 pub mod model;
 pub mod profile;
 pub mod schedule;
+pub mod settings;
 pub mod team;
 pub mod todo;
 
@@ -113,5 +114,10 @@ impl HelmPaths {
     /// Where handoff files go (`docs/specs/M5-accounts.md` §3.6).
     pub fn handoffs(&self) -> PathBuf {
         self.home.join("handoffs")
+    }
+
+    /// Helm's settings (`docs/specs/M5-settings.md` §3.1).
+    pub fn config_file(&self) -> PathBuf {
+        self.home.join("config.json")
     }
 }

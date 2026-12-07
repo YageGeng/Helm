@@ -206,16 +206,12 @@ impl Workspace {
         );
     }
 
-    /// The settings page: for now its 账号 section.
-    pub(crate) fn settings_page(self) -> impl IntoElement {
+    /// The settings page's 账号 section.
+    pub(crate) fn accounts_section(self) -> impl IntoElement {
         let book = self.accounts;
         self.task(self.load_quotas());
         view()
-            .flex_1()
-            .px(px(24.0))
-            .pt(px(20.0))
             .gap(px(16.0))
-            .child(ui::page_header(t!("设置"), t!("账号与偏好"), view()))
             .child(
                 view()
                     .flex_row()

@@ -27,6 +27,8 @@ fn settings_lists_renames_and_deletes_accounts() {
     app.wait_for_within("label:设置", LOAD)
         .expect("status bar shown");
     app.press("label:设置").expect("settings opened");
+    app.press("label:设置分区：账号")
+        .expect("accounts section opened");
     app.wait_for_within("text:工作号", LOAD)
         .expect("account listed");
     app.wait_for("text:未登录").expect("not signed in yet");

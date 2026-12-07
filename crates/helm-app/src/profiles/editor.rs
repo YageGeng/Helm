@@ -79,13 +79,7 @@ impl Workspace {
             profile
                 .map(ProfileDraft::from)
                 .unwrap_or_else(|| ProfileDraft {
-                    agent_id: self.agents.with_untracked(|agents| {
-                        agents
-                            .iter()
-                            .find(|a| a.available)
-                            .map(|a| a.id.clone())
-                            .unwrap_or_default()
-                    }),
+                    agent_id: self.default_agent().unwrap_or_default(),
                     ..ProfileDraft::default()
                 });
         self.my_agents.notice.set(None);

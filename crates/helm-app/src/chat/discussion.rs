@@ -105,15 +105,9 @@ impl From<DiscussionDraft> for NewDiscussion {
 }
 
 impl Workspace {
-    /// Opens the new-discussion dialog on the first installed agent.
+    /// Opens the new-discussion dialog on the default agent.
     pub(crate) fn open_discussion_dialog(self) {
-        let agent_id = self.agents.with_untracked(|agents| {
-            agents
-                .iter()
-                .find(|a| a.available)
-                .map(|a| a.id.clone())
-                .unwrap_or_default()
-        });
+        let agent_id = self.default_agent().unwrap_or_default();
         self.agent_menu.set(false);
         self.discussion_draft
             .set(Some(DiscussionDraft::new(&agent_id)));

@@ -214,16 +214,10 @@ impl Workspace {
     }
 
     /// Opens the editor on `team`, or on a new one: a leader and two
-    /// members on the first installed agent.
+    /// members on the default agent.
     pub(crate) fn open_team_editor(self, team: Option<&Team>) {
         let draft = team.map(TeamDraft::from).unwrap_or_else(|| {
-            let agent_id = self.agents.with_untracked(|agents| {
-                agents
-                    .iter()
-                    .find(|a| a.available)
-                    .map(|a| a.id.clone())
-                    .unwrap_or_default()
-            });
+            let agent_id = self.default_agent().unwrap_or_default();
             let mut draft = TeamDraft {
                 id: None,
                 name: String::new(),

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use nsh_core::i18n::{add_translations, set_locale};
 use nsh_core::platform::Locale;
 
+use crate::preferences::UiChoice;
+
 /// One of the languages the status bar switches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum Language {
@@ -16,22 +18,8 @@ pub(crate) enum Language {
     English,
 }
 
-impl Language {
-    /// The other language.
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Chinese => Self::English,
-            Self::English => Self::Chinese,
-        }
-    }
-
-    /// Its own name, shown in the status bar in that language.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Chinese => "中文",
-            Self::English => "English",
-        }
-    }
+impl UiChoice for Language {
+    const ALL: &'static [Self] = &[Self::Chinese, Self::English];
 
     /// Its locale tag, as the `locales/` files are named.
     fn tag(self) -> &'static str {
@@ -41,6 +29,16 @@ impl Language {
         }
     }
 
+    /// Its own name, the same in either language.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chinese => "中文",
+            Self::English => "English",
+        }
+    }
+}
+
+impl Language {
     /// Its translations file.
     fn json(self) -> &'static str {
         match self {
@@ -85,6 +83,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::Language;
+    use crate::preferences::UiChoice;
 
     /// The literal keys of every `t!("...")` in the crate's sources.
     fn literal_keys() -> Vec<String> {

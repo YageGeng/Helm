@@ -415,5 +415,18 @@
   "4 轮": "4 rounds",
   "5 轮": "5 rounds",
   "主持：%{chair} · 成员：%{members}": "Chair: %{chair} · Members: %{members}",
-  "所有人": "everyone"
+  "所有人": "everyone",
+  "通用": "General",
+  "设置文件有误，正在使用默认设置：%{problem}": "The settings file has a problem; using the defaults: %{problem}",
+  "设置分区：%{name}": "Settings section: %{name}",
+  "语言": "Language",
+  "界面使用的语言": "The language of the interface",
+  "外观": "Appearance",
+  "浅色、深色，或跟随系统": "Light, dark, or as the system is",
+  "配色": "Palette",
+  "界面的配色方案": "The interface's color scheme",
+  "默认 Agent": "Default agent",
+  "新建会话、任务和群聊时先选中的 agent": "The agent picked first for new conversations, tasks and discussions",
+  "中文": "中文",
+  "English": "English"
 }

@@ -391,6 +391,7 @@ impl Workspace {
             }
             CoreEvent::TeamChanged(team) => self.team_changed(team),
             CoreEvent::TeamRunChanged(run) => self.team_run_changed(run),
+            CoreEvent::SettingsChanged(state) => self.settings_changed(state),
         }
     }
 }

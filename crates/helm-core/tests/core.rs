@@ -26,7 +26,11 @@ impl TestCore {
         let home = std::env::temp_dir()
             .join(format!("helm-core-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let paths = HelmPaths::new(home);
+        Self::serve(HelmPaths::new(home)).await
+    }
+
+    /// Starts a core in `paths`' home as it is, for a restart.
+    async fn serve(paths: HelmPaths) -> Self {
         let server =
             CoreServer::bind(&paths, "test").await.expect("core binds");
         let store = Store::open(&paths.database()).await.expect("store opens");
@@ -730,4 +734,90 @@ async fn profiles_are_checked_archived_and_start_chats() {
         .unwrap();
     assert_eq!(client.call(ListProfiles {}).await.unwrap().len(), 2);
     core.stop().await;
+}
+
+#[tokio::test]
+async fn settings_are_kept_and_a_broken_file_is_left_alone() {
+    use helm_protocol::settings::{
+        GeneralSettings, GetSettings, SetSettings, SettingsState,
+    };
+
+    let core = TestCore::start("settings").await;
+    let (client, _events) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let state = client.call(GetSettings {}).await.unwrap();
+    assert_eq!(state, SettingsState::default(), "no file: the defaults");
+    let general = GeneralSettings {
+        language: Some("en".into()),
+        palette: Some("nord".into()),
+        appearance: Some("dark".into()),
+        default_agent: Some("codex-acp".into()),
+    };
+    let set_general = |general: GeneralSettings| SetSettings {
+        general: Some(general),
+    };
+    for wrong in [
+        GeneralSettings {
+            default_agent: Some("nobody".into()),
+            ..general.clone()
+        },
+        GeneralSettings {
+            language: Some(String::new()),
+            ..general.clone()
+        },
+    ] {
+        client
+            .call(set_general(wrong))
+            .await
+            .expect_err("a wrong setting is refused");
+    }
+    let saved = client
+        .call(SetSettings {
+            general: Some(general.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.settings.general, general);
+
+    // A restart reads them back.
+    let paths = core.paths.clone();
+    drop(client);
+    core.stop().await;
+    let core = TestCore::serve(paths.clone()).await;
+    let (client, _events) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let state = client.call(GetSettings {}).await.unwrap();
+    assert_eq!(state.settings.general, general);
+    assert_eq!(state.problem, None);
+
+    // A file that does not parse: the defaults, a problem, and saving is
+    // refused so the file stays for the user to fix.
+    drop(client);
+    core.stop().await;
+    std::fs::write(paths.config_file(), "{ not json").unwrap();
+    let core = TestCore::serve(paths.clone()).await;
+    let (client, _events) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let state = client.call(GetSettings {}).await.unwrap();
+    assert_eq!(state.settings, Default::default());
+    assert!(state.problem.is_some());
+    client
+        .call(SetSettings {
+            general: Some(general),
+        })
+        .await
+        .expect_err("not saved over a broken file");
+    assert_eq!(
+        std::fs::read_to_string(paths.config_file()).unwrap(),
+        "{ not json"
+    );
+    drop(client);
+    core.stop().await;
+    let _ = std::fs::remove_dir_all(paths.home());
 }

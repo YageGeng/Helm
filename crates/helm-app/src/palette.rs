@@ -1,9 +1,9 @@
 //! Antumi's five palettes, each a light and a dark set of theme tokens
 //! (`themes/*.json`, generated from Antumi's `styles.css`).
 
+use crate::preferences::UiChoice;
 use nsh_base::Theme;
 use nsh_core::prelude::*;
-use nsh_core::t;
 
 /// One of the palettes the status bar cycles through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,20 +17,26 @@ pub(crate) enum Palette {
     Catppuccin,
 }
 
-impl Palette {
-    /// The palette after this one, wrapping around.
-    pub(crate) fn next(self) -> Self {
+impl UiChoice for Palette {
+    const ALL: &'static [Self] = &[
+        Self::Terracotta,
+        Self::Indigo,
+        Self::Nord,
+        Self::Paper,
+        Self::Catppuccin,
+    ];
+
+    fn tag(self) -> &'static str {
         match self {
-            Self::Terracotta => Self::Indigo,
-            Self::Indigo => Self::Nord,
-            Self::Nord => Self::Paper,
-            Self::Paper => Self::Catppuccin,
-            Self::Catppuccin => Self::Terracotta,
+            Self::Terracotta => "terracotta",
+            Self::Indigo => "indigo",
+            Self::Nord => "nord",
+            Self::Paper => "paper",
+            Self::Catppuccin => "catppuccin",
         }
     }
 
-    /// The name shown in the status bar.
-    pub(crate) fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Terracotta => "Terracotta",
             Self::Indigo => "Indigo",
@@ -39,7 +45,9 @@ impl Palette {
             Self::Catppuccin => "Catppuccin",
         }
     }
+}
 
+impl Palette {
     /// The palette's theme file.
     fn json(self) -> &'static str {
         match self {
@@ -63,32 +71,6 @@ impl Palette {
                     error
                 );
             }
-        }
-    }
-}
-
-/// Steps through light, dark and the system's choice.
-pub(crate) trait AppearanceCycle {
-    /// The appearance after this one, wrapping around.
-    fn next(self) -> Self;
-    /// The name shown in the status bar.
-    fn label(self) -> String;
-}
-
-impl AppearanceCycle for Appearance {
-    fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
-
-    fn label(self) -> String {
-        match self {
-            Self::System => t!("跟随系统"),
-            Self::Light => t!("浅色"),
-            Self::Dark => t!("深色"),
         }
     }
 }

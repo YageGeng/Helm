@@ -191,12 +191,10 @@ impl ScheduleDraft {
 }
 
 impl Workspace {
-    /// Opens the editor on `draft`, the first agent picked for a new one.
+    /// Opens the editor on `draft`, the default agent picked for a new one.
     pub(crate) fn open_editor(self, mut draft: ScheduleDraft) {
         if draft.chat.is_none() && draft.agent_id.is_none() {
-            draft.agent_id = self.agents.with_untracked(|agents| {
-                agents.iter().find(|a| a.available).map(|a| a.id.clone())
-            });
+            draft.agent_id = self.default_agent();
         }
         self.routines.notice.set(None);
         self.routines.editor.set(Some(draft));

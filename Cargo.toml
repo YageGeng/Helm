@@ -65,7 +65,7 @@ tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["codec"] }
 
 # HTTP
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "=0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Processes and terminals
 portable-pty = "0.9"

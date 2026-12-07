@@ -110,7 +110,17 @@ impl Workspace {
                     .child(text(t!("新建群聊…")).text_size(px(13.0))),
             )
             .child(each(
-                move || self.agents.get(),
+                move || {
+                    let chosen = self.settings.with(|state| {
+                        state.settings.general.default_agent.clone()
+                    });
+                    let mut agents = self.agents.get();
+                    // The default agent leads; the rest keep their order.
+                    agents.sort_by_key(|agent| {
+                        Some(&agent.id) != chosen.as_ref()
+                    });
+                    agents
+                },
                 |agent: &AgentInfo| agent.id.clone(),
                 move |agent, _| {
                     let AgentInfo {

@@ -20,6 +20,7 @@ use crate::profile::{AgentProfile, ProfileId};
 use crate::schedule::{
     Schedule, ScheduleId, ScheduleRun, ScheduleSpec, ScheduleTarget,
 };
+use crate::settings::{GetSettings, SetSettings, SettingsState};
 use crate::team::{Team, TeamId, TeamMember, TeamRoster, TeamRun};
 use crate::todo::{ConversationTodos, NewTodoItem, TodoGroup};
 
@@ -1154,6 +1155,8 @@ core_methods! {
     AgentDispatch => "mcp.agent_dispatch", AgentCall;
     McpAgentStatus => "mcp.agent_status", Vec<AgentCall>;
     McpCancelCall => "mcp.agent_cancel", AgentCall;
+    GetSettings => "settings.get", SettingsState;
+    SetSettings => "settings.set", SettingsState;
     ListTeams => "team.list", Vec<Team>;
     SaveTeam => "team.save", Team;
     ArchiveTeam => "team.archive", Team;
@@ -1230,6 +1233,9 @@ pub enum CoreEvent {
     /// A team run started or changed state.
     #[serde(rename = "team_run.changed")]
     TeamRunChanged(TeamRun),
+    /// The settings were changed.
+    #[serde(rename = "settings.changed")]
+    SettingsChanged(SettingsState),
     /// A conversation's to-dos changed; every group it has.
     #[serde(rename = "todo.changed")]
     TodosChanged(ConversationTodos),
