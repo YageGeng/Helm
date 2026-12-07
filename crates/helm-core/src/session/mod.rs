@@ -38,6 +38,7 @@ use self::queue::Outgoing;
 use self::recorder::Recorder;
 use crate::mcp::McpKey;
 use crate::quotas::Quotas;
+use crate::settings::SettingsFile;
 
 /// Where a command's answer goes.
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
@@ -111,7 +112,10 @@ impl SessionCommand {
     }
 }
 
-/// Every conversation's session, started on its first message.
+/// Every conversation's session, started on its first message: built
+/// from the store, the event sender and the shared services; the rest
+/// starts empty.
+#[derive(typed_builder::TypedBuilder)]
 pub(crate) struct Sessions {
     paths: HelmPaths,
     store: Store,
@@ -119,43 +123,25 @@ pub(crate) struct Sessions {
     /// The accounts' last quota readings, for moving off a used-up one.
     quotas: Arc<Quotas>,
     /// Limits in a row and the go-ons waiting for a reset.
+    #[builder(default, setter(skip))]
     resumes: Resumes,
     /// Signs the helm-mcp entry every ACP session gets.
     mcp: Arc<McpKey>,
     /// Every conversation whose turn ended or whose session failed, for
     /// the delegations that wait on it.
     turn_ends: mpsc::UnboundedSender<ConversationId>,
+    /// Read by recorders, for whether first messages name chats.
+    settings: Arc<SettingsFile>,
     /// Connected on first use, so a core with no sessions needs no daemon.
+    #[builder(default, setter(skip))]
     daemon: OnceCell<DaemonLink>,
+    #[builder(default, setter(skip))]
     live: tokio::sync::Mutex<
         HashMap<ConversationId, mpsc::UnboundedSender<SessionCommand>>,
     >,
 }
 
 impl Sessions {
-    /// Sessions of the conversations in `store`, telling clients through
-    /// `events` and turn ends through `turn_ends`.
-    pub(crate) fn new(
-        paths: HelmPaths,
-        store: Store,
-        events: broadcast::Sender<CoreEvent>,
-        quotas: Arc<Quotas>,
-        mcp: Arc<McpKey>,
-        turn_ends: mpsc::UnboundedSender<ConversationId>,
-    ) -> Self {
-        Self {
-            paths,
-            store,
-            events,
-            quotas,
-            mcp,
-            turn_ends,
-            resumes: Resumes::default(),
-            daemon: OnceCell::new(),
-            live: tokio::sync::Mutex::new(HashMap::new()),
-        }
-    }
-
     /// Where `conversation`'s agent works: its task's worktree, its
     /// project's folder, or `~/.helm/scratch` without a project.
     pub(crate) async fn working_directory(
@@ -514,6 +500,7 @@ impl Sessions {
             conversation_id.clone(),
             self.store.clone(),
             self.events.clone(),
+            Arc::clone(&self.settings),
         );
         recorder.restore_queue().await;
         recorder
@@ -772,7 +759,12 @@ impl Sessions {
 
     /// A recorder of `id` with no session behind it.
     fn recorder_of(&self, id: &ConversationId) -> Recorder {
-        Recorder::new(id.clone(), self.store.clone(), self.events.clone())
+        Recorder::new(
+            id.clone(),
+            self.store.clone(),
+            self.events.clone(),
+            Arc::clone(&self.settings),
+        )
     }
 
     /// The error of a command whose session ended before answering.

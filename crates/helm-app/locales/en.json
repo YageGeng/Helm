@@ -440,5 +440,22 @@
   "还没有团队": "No teams yet",
   "新建一个：一位队长带两到五位成员，一起完成一个任务。": "Make one: a leader and two to five members carry out a task together.",
   "还没有智能体": "No agents yet",
-  "新建一个，给它起名字、写好角色，以后用它开会话。": "Make one: give it a name and a role, then start conversations with it."
+  "新建一个，给它起名字、写好角色，以后用它开会话。": "Make one: give it a name and a role, then start conversations with it.",
+  "自动起标题": "Auto titles",
+  "用第一条消息给新会话命名": "Name new conversations after their first message",
+  "开启": "On",
+  "自动归档": "Auto-archive",
+  "这么多天没有新消息的空闲会话自动归档；有任务的会话不归档": "Idle conversations with no new message for this many days are archived; task conversations are kept",
+  "从不": "Never",
+  "worktree 目录": "Worktree folder",
+  "新任务的 worktree 放在这里；留空用 ~/.helm/worktrees": "New tasks' worktrees go here; empty uses ~/.helm/worktrees",
+  "自动清理 worktree": "Auto-clean worktrees",
+  "任务完成或取消后，没有未提交改动且提交已合并时自动删除": "Removed once a task is done or abandoned, when nothing is uncommitted and its commits are merged",
+  "已归档的会话": "Archived conversations",
+  "恢复后回到侧栏；删除会去掉会话里的所有内容": "Restored ones return to the sidebar; deleting removes everything in the conversation",
+  "没有归档的会话": "No archived conversations",
+  "%{agent} · %{ago}归档": "%{agent} · archived %{ago}",
+  "恢复": "Restore",
+  "归档：%{title}": "Archive: %{title}",
+  "删除：%{title}": "Delete: %{title}"
 }

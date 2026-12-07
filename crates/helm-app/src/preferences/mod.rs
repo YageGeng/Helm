@@ -2,6 +2,10 @@
 //! left, the chosen one on the right; the 通用 section's choices, kept by
 //! the core and applied here.
 
+mod chat;
+
+pub(crate) use chat::ArchiveShelf;
+
 use helm_protocol::settings::{
     GeneralSettings, GetSettings, SetSettings, SettingsState,
 };
@@ -71,17 +75,19 @@ impl UiChoice for Appearance {
 pub(crate) enum SettingsSection {
     #[default]
     General,
+    Chat,
     Accounts,
 }
 
 impl SettingsSection {
     /// Every section, in the order the page lists them.
-    const ALL: [Self; 2] = [Self::General, Self::Accounts];
+    const ALL: [Self; 3] = [Self::General, Self::Chat, Self::Accounts];
 
     /// Its name.
     fn label(self) -> String {
         match self {
             Self::General => t!("通用"),
+            Self::Chat => t!("会话"),
             Self::Accounts => t!("账号"),
         }
     }
@@ -133,15 +139,12 @@ impl Workspace {
     fn save_general(self, change: impl FnOnce(&mut GeneralSettings)) {
         self.settings
             .update(|state| change(&mut state.settings.general));
-        let set = SetSettings {
+        self.save_settings(SetSettings {
             general: Some(
                 self.settings
                     .with_untracked(|state| state.settings.general.clone()),
             ),
-        };
-        self.request(set, self.settings_notice, |this, state| {
-            this.settings_notice.set(None);
-            this.settings_changed(state);
+            ..SetSettings::default()
         });
     }
 
@@ -219,6 +222,15 @@ impl Workspace {
                     .text_color(move || theme().destructive)
                 },
             ))
+            // Why the last save failed, whichever section made it.
+            .child(when(
+                move || self.settings_notice.with(Option::is_some),
+                move || {
+                    text(move || self.settings_notice.get().unwrap_or_default())
+                        .text_size(px(SMALL))
+                        .text_color(token("warning"))
+                },
+            ))
             .child(
                 view()
                     .flex_1()
@@ -258,6 +270,12 @@ impl Workspace {
                                             == SettingsSection::General
                                     },
                                     move || self.general_section(),
+                                ))
+                                .child(when(
+                                    move || {
+                                        section.get() == SettingsSection::Chat
+                                    },
+                                    move || self.chat_section(),
                                 ))
                                 .child(when(
                                     move || {
@@ -384,14 +402,6 @@ impl Workspace {
                             )
                         },
                     )),
-            ))
-            .child(when(
-                move || self.settings_notice.with(Option::is_some),
-                move || {
-                    text(move || self.settings_notice.get().unwrap_or_default())
-                        .text_size(px(SMALL))
-                        .text_color(token("warning"))
-                },
             ))
     }
 }

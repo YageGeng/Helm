@@ -757,6 +757,7 @@ async fn settings_are_kept_and_a_broken_file_is_left_alone() {
     };
     let set_general = |general: GeneralSettings| SetSettings {
         general: Some(general),
+        ..SetSettings::default()
     };
     for wrong in [
         GeneralSettings {
@@ -773,12 +774,7 @@ async fn settings_are_kept_and_a_broken_file_is_left_alone() {
             .await
             .expect_err("a wrong setting is refused");
     }
-    let saved = client
-        .call(SetSettings {
-            general: Some(general.clone()),
-        })
-        .await
-        .unwrap();
+    let saved = client.call(set_general(general.clone())).await.unwrap();
     assert_eq!(saved.settings.general, general);
 
     // A restart reads them back.
@@ -808,9 +804,7 @@ async fn settings_are_kept_and_a_broken_file_is_left_alone() {
     assert_eq!(state.settings, Default::default());
     assert!(state.problem.is_some());
     client
-        .call(SetSettings {
-            general: Some(general),
-        })
+        .call(set_general(general))
         .await
         .expect_err("not saved over a broken file");
     assert_eq!(
@@ -820,4 +814,131 @@ async fn settings_are_kept_and_a_broken_file_is_left_alone() {
     drop(client);
     core.stop().await;
     let _ = std::fs::remove_dir_all(paths.home());
+}
+
+#[tokio::test]
+async fn conversation_rules_and_worktree_folders_are_checked() {
+    use helm_protocol::core::{
+        ArchiveConversation, DeleteConversation, ListArchived,
+        UnarchiveConversation,
+    };
+    use helm_protocol::settings::{
+        ChatSettings, SetSettings, WorktreeSettings,
+    };
+
+    let core = TestCore::start("conversation-rules").await;
+    let (client, _events) =
+        CoreClient::connect(&core.endpoint(), ClientKind::Desktop)
+            .await
+            .unwrap();
+    let home = core.paths.home().to_path_buf();
+    let shop = home.join("shop");
+    let project = client
+        .call(NewProject {
+            path: shop.clone(),
+            name: "shop".into(),
+            color: None,
+        })
+        .await
+        .unwrap();
+
+    // Auto-archiving waits at least a day.
+    let chat = |days| SetSettings {
+        chat: Some(ChatSettings {
+            auto_title: false,
+            auto_archive_days: days,
+        }),
+        ..SetSettings::default()
+    };
+    client.call(chat(Some(0))).await.expect_err("zero days");
+    let saved = client.call(chat(Some(30))).await.unwrap();
+    assert_eq!(saved.settings.chat.auto_archive_days, Some(30));
+    assert!(!saved.settings.chat.auto_title);
+
+    // A worktree folder is absolute, outside every project, and made.
+    let worktree = |root: &str| SetSettings {
+        worktree: Some(WorktreeSettings {
+            root: Some(root.into()),
+            auto_clean: true,
+        }),
+        ..SetSettings::default()
+    };
+    let relative = client.call(worktree("trees")).await.expect_err("relative");
+    assert!(relative.to_string().contains("绝对路径"), "{relative}");
+    let sneaky = home.join("other/../shop/trees");
+    client
+        .call(worktree(&sneaky.to_string_lossy()))
+        .await
+        .expect_err("`..` into a project");
+    let inside = shop.join("trees");
+    let inside = client
+        .call(worktree(&inside.to_string_lossy()))
+        .await
+        .expect_err("inside a project");
+    assert!(inside.to_string().contains("shop"), "{inside}");
+    let outside = home.join("trees");
+    let saved = client
+        .call(worktree(&outside.to_string_lossy()))
+        .await
+        .unwrap();
+    assert_eq!(saved.settings.worktree.root.as_deref(), Some(&*outside));
+    assert!(outside.is_dir(), "the folder is made");
+
+    // Archived: out of the list, in the archive; only then deletable.
+    let conversation = client
+        .call(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .project_id(project.id.clone())
+                .agent_id("codex-acp")
+                .build(),
+        )
+        .await
+        .unwrap();
+    let id = conversation.id.clone();
+    let listed = || ListConversations {
+        project_id: Some(project.id.clone()),
+    };
+    let refused = client
+        .call(DeleteConversation {
+            conversation_id: id.clone(),
+        })
+        .await
+        .expect_err("not archived yet");
+    assert!(refused.to_string().contains("归档"), "{refused}");
+    let archived = client
+        .call(ArchiveConversation {
+            conversation_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(archived.archived_at.is_some());
+    assert!(client.call(listed()).await.unwrap().is_empty());
+    let held = client.call(ListArchived {}).await.unwrap();
+    assert_eq!(held.len(), 1);
+    let back = client
+        .call(UnarchiveConversation {
+            conversation_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(back.archived_at, None);
+    assert_eq!(client.call(listed()).await.unwrap().len(), 1);
+    client
+        .call(ArchiveConversation {
+            conversation_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    client
+        .call(DeleteConversation {
+            conversation_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(client.call(ListArchived {}).await.unwrap().is_empty());
+
+    drop(client);
+    core.stop().await;
+    let _ = std::fs::remove_dir_all(home);
 }

@@ -640,6 +640,30 @@ pub struct MarkRead {
     pub conversation_id: ConversationId,
 }
 
+/// Params of `conversation.archive`: out of the sidebar, its session
+/// stopped; everything in it is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveConversation {
+    pub conversation_id: ConversationId,
+}
+
+/// Params of `conversation.unarchive`: back in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnarchiveConversation {
+    pub conversation_id: ConversationId,
+}
+
+/// Params of `conversation.list_archived`: newest archived first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListArchived {}
+
+/// Params of `conversation.delete`: only an archived conversation, with
+/// everything said in it; its worktree and branch stay on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteConversation {
+    pub conversation_id: ConversationId,
+}
+
 /// Params of `conversation.cancel_resume`: the core does not go on by
 /// itself after the conversation's last usage limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1167,6 +1191,10 @@ core_methods! {
     TeamFinish => "mcp.team_finish", TeamRun;
     NewDiscussion => "discussion.create", Conversation;
     GetDiscussion => "discussion.get", Discussion;
+    ArchiveConversation => "conversation.archive", Conversation;
+    UnarchiveConversation => "conversation.unarchive", Conversation;
+    ListArchived => "conversation.list_archived", Vec<Conversation>;
+    DeleteConversation => "conversation.delete", Ack;
 }
 
 /// A notification the core sends, typed.

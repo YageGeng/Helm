@@ -421,6 +421,13 @@ impl Workspace {
                 }
             }
             CoreEvent::ConversationChanged(conversation) => {
+                self.shelve(&conversation);
+                if conversation.archived_at.is_some() {
+                    self.conversations.update(|all| {
+                        all.retain(|held| held.id != conversation.id)
+                    });
+                    return;
+                }
                 let before = self.conversations.with_untracked(|all| {
                     all.iter()
                         .find(|held| held.id == conversation.id)

@@ -3,6 +3,7 @@
 //! §2.3–2.5).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::MaybeUndefined;
@@ -23,6 +24,7 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 
 use super::config::{ConfigRoute, LEGACY_MODE, SessionConfig};
 use super::queue::Queue;
+use crate::settings::SettingsFile;
 
 /// Which streamed text an item collects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,8 @@ pub(crate) struct Recorder {
     conversation_id: ConversationId,
     store: Store,
     events: broadcast::Sender<CoreEvent>,
+    /// Read for whether a first message names the conversation.
+    settings: Arc<SettingsFile>,
     state: Mutex<State>,
 }
 
@@ -212,11 +216,13 @@ impl Recorder {
         conversation_id: ConversationId,
         store: Store,
         events: broadcast::Sender<CoreEvent>,
+        settings: Arc<SettingsFile>,
     ) -> Self {
         Self {
             conversation_id,
             store,
             events,
+            settings,
             state: Mutex::new(State::default()),
         }
     }
@@ -518,6 +524,13 @@ impl Recorder {
         let Some(line) = line else {
             return;
         };
+        if !self.settings.current().await.chat.auto_title {
+            tracing::info!(
+                "left {} untitled: auto titles are off",
+                self.conversation_id
+            );
+            return;
+        }
         let mut title: String = line.chars().take(TITLE_CHARS).collect();
         if line.chars().count() > TITLE_CHARS {
             title.push('…');
@@ -1065,6 +1078,8 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use agent_client_protocol::v1::schema::{
         ContentBlock, ContentChunk, Cost, PermissionOption,
         PermissionOptionKind, PromptResponse, RequestPermissionRequest,
@@ -1077,6 +1092,10 @@ mod tests {
     };
     use helm_store::Store;
     use tokio::sync::broadcast;
+
+    use helm_protocol::settings::{ChatSettings, SetSettings};
+
+    use crate::settings::SettingsFile;
 
     use super::Recorder;
 
@@ -1100,7 +1119,16 @@ mod tests {
             .await
             .expect("conversation");
         let (events, told) = broadcast::channel(64);
-        let recorder = Recorder::new(conversation.id, store.clone(), events);
+        let settings = Arc::new(
+            SettingsFile::load(
+                dir.join("config.json"),
+                store.clone(),
+                events.clone(),
+            )
+            .await,
+        );
+        let recorder =
+            Recorder::new(conversation.id, store.clone(), events, settings);
         (recorder, store, told)
     }
 
@@ -1162,6 +1190,36 @@ mod tests {
         assert_eq!(text, Some("Hello"));
         assert_eq!(items_told(&mut told), 2, "the whole text, then the end");
         assert_eq!(status(&recorder, &store).await, ConversationStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_first_message_names_the_chat_only_with_auto_titles_on() {
+        let title = |recorder: Recorder, store: Store| async move {
+            recorder
+                .begin_turn("fix the pager".into(), Vec::new())
+                .await
+                .expect("turn");
+            store
+                .existing_conversation(&recorder.conversation_id)
+                .await
+                .expect("conversation")
+                .title
+        };
+        let (on, store, _told) = recorder("titled").await;
+        assert_eq!(title(on, store).await, "fix the pager");
+
+        let (off, store, _told) = recorder("untitled").await;
+        off.settings
+            .set(SetSettings {
+                chat: Some(ChatSettings {
+                    auto_title: false,
+                    auto_archive_days: None,
+                }),
+                ..SetSettings::default()
+            })
+            .await
+            .expect("auto titles off");
+        assert_eq!(title(off, store).await, "");
     }
 
     #[tokio::test]

@@ -1,6 +1,8 @@
 //! Helm's settings (`docs/specs/M5-settings.md` §3): kept by the core in
 //! `~/.helm/config.json`, one section at a time.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// Every setting; a missing section or field takes its default.
@@ -8,6 +10,10 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     #[serde(default)]
     pub general: GeneralSettings,
+    #[serde(default)]
+    pub chat: ChatSettings,
+    #[serde(default)]
+    pub worktree: WorktreeSettings,
 }
 
 /// The 通用 section. The UI's own choices are kept as the app names
@@ -29,6 +35,39 @@ pub struct GeneralSettings {
     pub default_agent: Option<String>,
 }
 
+/// The 会话 section's conversation rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    /// Whether an untitled conversation is named after its first message.
+    pub auto_title: bool,
+    /// Days without a new message after which an idle conversation is
+    /// archived; `None` never archives by itself.
+    pub auto_archive_days: Option<u32>,
+}
+
+impl Default for ChatSettings {
+    /// Titles on, nothing archived by itself.
+    fn default() -> Self {
+        Self {
+            auto_title: true,
+            auto_archive_days: None,
+        }
+    }
+}
+
+/// Where tasks' worktrees go and whether finished ones are removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeSettings {
+    /// An absolute folder outside every project; `None` is
+    /// `~/.helm/worktrees`. Only new worktrees go there.
+    pub root: Option<PathBuf>,
+    /// Remove a task's worktree once it is done or abandoned, when
+    /// nothing in it can be lost (the rules of `worktree.clean`).
+    pub auto_clean: bool,
+}
+
 /// The settings and, when `config.json` could not be read, why: then
 /// the defaults are in use and nothing is saved until it is fixed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,4 +87,8 @@ pub struct GetSettings {}
 pub struct SetSettings {
     #[serde(default)]
     pub general: Option<GeneralSettings>,
+    #[serde(default)]
+    pub chat: Option<ChatSettings>,
+    #[serde(default)]
+    pub worktree: Option<WorktreeSettings>,
 }

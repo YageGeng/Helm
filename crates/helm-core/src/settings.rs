@@ -6,16 +6,24 @@ use std::path::PathBuf;
 use helm_agents::find_adapter;
 use helm_protocol::core::{CoreEvent, RpcError};
 use helm_protocol::settings::{
-    GeneralSettings, SetSettings, Settings, SettingsState,
+    ChatSettings, GeneralSettings, SetSettings, Settings, SettingsState,
+    WorktreeSettings,
 };
+use helm_store::Store;
 use tokio::sync::{Mutex, broadcast};
 
 /// Longest UI choice kept (a locale tag, a palette or appearance name).
 const MAX_CHOICE: usize = 64;
 
+/// Most days auto-archiving may wait: ten years.
+const MAX_ARCHIVE_DAYS: u32 = 3650;
+
 /// The settings file and what it holds.
+#[derive(typed_builder::TypedBuilder)]
 pub(crate) struct SettingsFile {
     path: PathBuf,
+    /// For checking a worktree folder against the projects.
+    store: Store,
     events: broadcast::Sender<CoreEvent>,
     state: Mutex<SettingsState>,
 }
@@ -25,6 +33,7 @@ impl SettingsFile {
     /// and also when it cannot be read, with why kept as the problem.
     pub(crate) async fn load(
         path: PathBuf,
+        store: Store,
         events: broadcast::Sender<CoreEvent>,
     ) -> Self {
         let state = match tokio::fs::read(&path).await {
@@ -44,11 +53,12 @@ impl SettingsFile {
             }
             Err(error) => Self::unreadable(&path, error.to_string()),
         };
-        Self {
-            path,
-            events,
-            state: Mutex::new(state),
-        }
+        Self::builder()
+            .path(path)
+            .store(store)
+            .events(events)
+            .state(Mutex::new(state))
+            .build()
     }
 
     /// The defaults, with `error` as the problem of the file at `path`.
@@ -69,6 +79,11 @@ impl SettingsFile {
         self.state.lock().await.clone()
     }
 
+    /// The settings in use.
+    pub(crate) async fn current(&self) -> Settings {
+        self.state.lock().await.settings.clone()
+    }
+
     /// `settings.set`: the sections given are checked, written to the
     /// file and told to clients. Refused while the file has a problem,
     /// so a file the user can still fix is never overwritten.
@@ -87,6 +102,14 @@ impl SettingsFile {
         if let Some(general) = set.general {
             Self::check_general(&general)?;
             settings.general = general;
+        }
+        if let Some(chat) = set.chat {
+            Self::check_chat(&chat)?;
+            settings.chat = chat;
+        }
+        if let Some(worktree) = set.worktree {
+            self.check_worktree(&worktree).await?;
+            settings.worktree = worktree;
         }
         self.write(&settings).await.map_err(|error| {
             tracing::error!(
@@ -122,6 +145,64 @@ impl SettingsFile {
             return Err(RpcError::refused(format!("unknown agent {agent}")));
         }
         Ok(())
+    }
+
+    /// `chat` checked: auto-archiving waits at least a day.
+    fn check_chat(chat: &ChatSettings) -> Result<(), RpcError> {
+        match chat.auto_archive_days {
+            Some(days) if !(1..=MAX_ARCHIVE_DAYS).contains(&days) => {
+                Err(RpcError::refused(format!(
+                    "自动归档的天数要在 1 到 {MAX_ARCHIVE_DAYS} 之间"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `worktree` checked: its folder is absolute, outside every project
+    /// (a worktree inside a checkout would show up in it), and is created
+    /// when missing.
+    async fn check_worktree(
+        &self,
+        worktree: &WorktreeSettings,
+    ) -> Result<(), RpcError> {
+        let Some(root) = &worktree.root else {
+            return Ok(());
+        };
+        // `..` would slip past the project check below, which compares
+        // path components as written.
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(RpcError::refused(
+                "worktree 目录必须是绝对路径，且不能含 ..",
+            ));
+        }
+        let projects = self.store.list_projects().await?;
+        if let Some(project) = projects
+            .iter()
+            .find(|project| root.starts_with(&project.path))
+        {
+            tracing::info!(
+                "refused worktree folder {} inside project {}",
+                root.display(),
+                project.name
+            );
+            return Err(RpcError::refused(format!(
+                "worktree 目录不能放在项目「{}」里面",
+                project.name
+            )));
+        }
+        tokio::fs::create_dir_all(root).await.map_err(|error| {
+            tracing::warn!(
+                "creating worktree folder {} failed: {}",
+                root.display(),
+                error
+            );
+            RpcError::refused(format!("无法创建 {}：{error}", root.display()))
+        })
     }
 
     /// Writes `settings` through a temporary file renamed over the old

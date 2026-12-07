@@ -20,6 +20,7 @@ use tokio::sync::broadcast;
 use crate::files::ProjectFiles;
 use crate::git::{Repo, WorktreePlan};
 use crate::session::Sessions;
+use crate::settings::SettingsFile;
 use crate::teams::{Teams, led_by};
 
 /// The closing line of a task's first prompt, by mode (Antumi's wording).
@@ -71,6 +72,8 @@ pub(crate) struct Tasks {
     sessions: Arc<Sessions>,
     /// Runs the tasks a team carries out.
     teams: Arc<Teams>,
+    /// Where worktrees go and whether finished ones are removed.
+    settings: Arc<SettingsFile>,
 }
 
 impl Tasks {
@@ -176,7 +179,30 @@ impl Tasks {
         let task = self.store.set_task_status(&id, status).await?;
         self.stop_agent(&task).await;
         self.teams.task_ended(&task).await;
-        Ok(self.changed(task))
+        let task = self.changed(task);
+        Ok(self.auto_clean(task).await)
+    }
+
+    /// With auto-cleaning on, removes the worktree of a task that just
+    /// ended, under the rules of `worktree.clean`; a refusal keeps it.
+    async fn auto_clean(&self, task: Task) -> Task {
+        if !self.settings.current().await.worktree.auto_clean {
+            return task;
+        }
+        match self.clean(task.id.clone()).await {
+            Ok(cleaned) => {
+                tracing::info!("auto-cleaned the worktree of task {}", task.id);
+                cleaned
+            }
+            Err(error) => {
+                tracing::info!(
+                    "kept the worktree of task {} on auto-clean: {}",
+                    task.id,
+                    error
+                );
+                task
+            }
+        }
     }
 
     /// Stops the agent of a task that is over, if one runs.
@@ -226,7 +252,8 @@ impl Tasks {
             .await?;
         self.stop_agent(&task).await;
         self.teams.task_ended(&task).await;
-        Ok(self.changed(task))
+        let task = self.changed(task);
+        Ok(self.auto_clean(task).await)
     }
 
     /// The worktree the task's conversation works in, if it still exists.
@@ -294,11 +321,14 @@ impl Tasks {
         }
         let team = self.teams.of_task(&task).await?;
 
-        let plan = WorktreePlan::for_task(
-            &task,
-            &self.paths.worktrees(),
-            &project.path,
-        );
+        let root = self
+            .settings
+            .current()
+            .await
+            .worktree
+            .root
+            .unwrap_or_else(|| self.paths.worktrees());
+        let plan = WorktreePlan::for_task(&task, &root, &project.path);
         let repo_path = project.path.clone();
         if !blocking(move || Ok(Repo::new(&repo_path).is_repo())).await? {
             return Err(RpcError::refused("项目不是 git 仓库"));

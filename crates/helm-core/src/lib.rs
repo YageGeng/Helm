@@ -3,6 +3,7 @@
 //! conversations' agent sessions (`docs/specs/M2-session.md`).
 
 mod accounts;
+mod conversations;
 mod delegations;
 mod discussions;
 mod files;
@@ -29,18 +30,19 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    Ack, AddAccount, AgentInfo, CORE_PROTOCOL_VERSION, CancelResume,
-    CancelTask, CancelTurn, CleanWorktree, CloseTerminal, CoreEndpoint,
-    CoreEvent, CoreMethod, DeleteAccount, DeleteTask, ForkConversation,
-    GetConfig, GetGitStatus, GetQueue, GetTaskChanges, GetTaskDiff, GitCommit,
-    Handoff, ListAccounts, ListAgents, ListChatItems, ListConversations,
-    ListDirFiles, ListFiles, ListProjects, ListQuotas, ListTasks, LoginAccount,
-    MarkRead, MoveTask, OpenTerminal, ReadFile, RefreshQuotas, RenameAccount,
-    ReopenTask, ResizeTerminal, RespondPermission, RpcError, RpcNotification,
-    RpcOutcome, RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
+    Ack, AddAccount, AgentInfo, ArchiveConversation, CORE_PROTOCOL_VERSION,
+    CancelResume, CancelTask, CancelTurn, CleanWorktree, CloseTerminal,
+    CoreEndpoint, CoreEvent, CoreMethod, DeleteAccount, DeleteConversation,
+    DeleteTask, ForkConversation, GetConfig, GetGitStatus, GetQueue,
+    GetTaskChanges, GetTaskDiff, GitCommit, Handoff, ListAccounts, ListAgents,
+    ListArchived, ListChatItems, ListConversations, ListDirFiles, ListFiles,
+    ListProjects, ListQuotas, ListTasks, LoginAccount, MarkRead, MoveTask,
+    OpenTerminal, ReadFile, RefreshQuotas, RenameAccount, ReopenTask,
+    ResizeTerminal, RespondPermission, RpcError, RpcNotification, RpcOutcome,
+    RpcRequest, RpcResponse, SendMessage, SendQueued, SetConfig,
     SetConversationAccount, StartTask, SubmitTask, SystemHello,
-    SystemHelloResult, Unqueue, UpdateTask, UsageQuery, WriteFile,
-    WriteTerminal,
+    SystemHelloResult, UnarchiveConversation, Unqueue, UpdateTask, UsageQuery,
+    WriteFile, WriteTerminal,
 };
 use helm_protocol::core::{
     AddTodos, AgentDispatch, ArchiveProfile, ArchiveTeam, CancelAgentCall,
@@ -224,11 +226,14 @@ impl CoreServer {
     /// `core.json`. Agent sessions start on their first message.
     pub async fn run(self, store: Store, shutdown: impl Future<Output = ()>) {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        let settings = settings::SettingsFile::load(
-            self.paths.config_file(),
-            events.clone(),
-        )
-        .await;
+        let settings = Arc::new(
+            settings::SettingsFile::load(
+                self.paths.config_file(),
+                store.clone(),
+                events.clone(),
+            )
+            .await,
+        );
         let mcp = Arc::new(self.mcp);
         let (turn_ends, ended_turns) = mpsc::unbounded_channel();
         let quotas = Arc::new(quotas::Quotas::new(
@@ -236,14 +241,17 @@ impl CoreServer {
             store.clone(),
             events.clone(),
         ));
-        let sessions = Arc::new(session::Sessions::new(
-            self.paths.clone(),
-            store.clone(),
-            events.clone(),
-            Arc::clone(&quotas),
-            Arc::clone(&mcp),
-            turn_ends,
-        ));
+        let sessions = Arc::new(
+            session::Sessions::builder()
+                .paths(self.paths.clone())
+                .store(store.clone())
+                .events(events.clone())
+                .quotas(Arc::clone(&quotas))
+                .mcp(Arc::clone(&mcp))
+                .turn_ends(turn_ends)
+                .settings(Arc::clone(&settings))
+                .build(),
+        );
         sessions.interrupt_stale().await;
         sessions.restore_resumes().await;
         let delegations = Arc::new(delegations::Delegations::new(
@@ -269,7 +277,17 @@ impl CoreServer {
             .events(events.clone())
             .sessions(Arc::clone(&sessions))
             .teams(Arc::clone(&teams))
+            .settings(Arc::clone(&settings))
             .build();
+        let conversations = Arc::new(
+            conversations::Conversations::builder()
+                .store(store.clone())
+                .events(events.clone())
+                .sessions(Arc::clone(&sessions))
+                .settings(Arc::clone(&settings))
+                .build(),
+        );
+        let archiving = Arc::clone(&conversations).start();
         let terminals =
             terminals::Terminals::new(Arc::clone(&sessions), events.clone());
         let poller = quotas.poll();
@@ -300,6 +318,7 @@ impl CoreServer {
             teams,
             discussions,
             settings,
+            conversations,
             mcp,
             events,
             version: self.version,
@@ -328,6 +347,7 @@ impl CoreServer {
         tracing::info!("core shutting down");
         poller.abort();
         schedules.abort();
+        archiving.abort();
         following.abort();
         service.sessions.shutdown().await;
         if let Err(error) = std::fs::remove_file(&self.endpoint_file) {
@@ -379,7 +399,9 @@ struct CoreService {
     delegations: Arc<delegations::Delegations>,
     teams: Arc<teams::Teams>,
     discussions: Arc<discussions::Discussions>,
-    settings: settings::SettingsFile,
+    settings: Arc<settings::SettingsFile>,
+    /// Archiving, by hand and by the quiet-days loop.
+    conversations: Arc<conversations::Conversations>,
     /// Tells which conversation an MCP connection serves.
     mcp: Arc<mcp::McpKey>,
     /// What every connection forwards to its client.
@@ -845,6 +867,48 @@ impl CoreService {
                 self.handle(params, async |service, seen: MarkScheduleSeen| {
                     service.scheduler.mark_seen(seen.id).await.map(|()| Ack {})
                 })
+                .await
+            }
+            ArchiveConversation::NAME => {
+                self.handle(
+                    params,
+                    async |service, archive: ArchiveConversation| {
+                        service
+                            .conversations
+                            .archive(archive.conversation_id)
+                            .await
+                    },
+                )
+                .await
+            }
+            UnarchiveConversation::NAME => {
+                self.handle(
+                    params,
+                    async |service, back: UnarchiveConversation| {
+                        service
+                            .conversations
+                            .unarchive(back.conversation_id)
+                            .await
+                    },
+                )
+                .await
+            }
+            ListArchived::NAME => {
+                self.handle(params, async |service, _: ListArchived| {
+                    service.conversations.list_archived().await
+                })
+                .await
+            }
+            DeleteConversation::NAME => {
+                self.handle(
+                    params,
+                    async |service, delete: DeleteConversation| {
+                        service
+                            .conversations
+                            .delete(delete.conversation_id)
+                            .await
+                    },
+                )
                 .await
             }
             MarkRead::NAME => {

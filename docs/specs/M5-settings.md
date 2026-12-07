@@ -110,3 +110,10 @@ McpServer { id, name, transport: Stdio{command, args, cwd} | Http{url},
   - app `preferences.rs`：`UiChoice` trait 给语言、配色、外观提供存盘用的名字；连上 core 后先读设置并应用；状态栏的三个切换和设置页的选项都会保存。设置页改成左侧分区：「通用」（语言、外观、配色、默认 Agent）和「账号」（原来的内容）。
   - 默认 agent：新建会话菜单里排第一；新建任务、档案、团队、群聊、定时的表单先选中它（没选或没安装时取第一个已安装的）。
   - 测试：core `settings_are_kept_and_a_broken_file_is_left_alone`（缺省值、错误值被拒、重启后读回、坏文件不覆盖）；app 的单元测试检查每个选项的名字都能读回；账号的窗口测试改成先点「账号」分区。KWin 截图 120–123：通用分区；改成英文 + Nord + 深色 + 默认 Codex；账号分区；重启 app 后设置仍在。
+- **6b 完成（2026-12-06）**：
+  - 协议：`Settings` 加 `chat{auto_title, auto_archive_days}`、`worktree{root, auto_clean}`，`SetSettings` 同步加两个可选分区；新方法 `conversation.archive` / `unarchive` / `list_archived` / `delete`（只能删已归档的；agent 忙时归档和删除都拒绝）。
+  - store：`set_conversation_archived`、`list_archived_conversations`、`delete_conversation`、`archive_stale_conversations`（一条 `UPDATE … RETURNING`：只归档空闲或失败、没置顶、不是任务会话、没有任务指向、最后一条消息早于截止时间的会话）。
+  - core：新 `conversations.rs`（`Conversations`）负责归档操作；自动归档在启动时、每小时、以及每次设置变化后各跑一次。设置校验：天数 1–3650；worktree 目录必须是绝对路径、不在任何项目里，不存在就创建。自动起标题关掉后，第一条消息不再给会话命名。新任务的 worktree 放到设置的目录；任务标记完成或取消后，开了自动清理就按 `worktree.clean` 的规则清理，不满足条件就保留。`Sessions` 改用 typed-builder。
+  - app：设置页加「会话」分区（自动起标题、自动归档天数、worktree 目录、自动清理、已归档列表：恢复 / 删除要确认）；侧栏会话行悬停时多一个「归档」按钮（agent 忙时不显示）；归档的会话从侧栏移走，恢复后回来。
+  - 测试：store `only_quiet_idle_chats_are_archived_and_archived_ones_can_go`；core `conversation_rules_and_worktree_folders_are_checked`；recorder 单元测试 `a_first_message_names_the_chat_only_with_auto_titles_on`；真实 codex 的任务测试加了第 5 步：自定义目录 + 完成后自动清理。KWin 截图 124–130。
+  - `shortcut:` 侧栏只有悬停按钮，没有右键菜单（app 还没有右键菜单组件，以后有了再加）；删除会话不删它的 worktree 和分支。

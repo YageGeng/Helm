@@ -18,8 +18,9 @@ use helm_protocol::core::{
     RespondPermission, StartMode, StartTask, SubmitTask, UpdateTask,
 };
 use helm_protocol::model::{
-    ChatContent, ConversationId, NewProject, NewTask, TaskStatus,
+    ChatContent, ConversationId, NewProject, NewTask, TaskStatus, TurnEnd,
 };
+use helm_protocol::settings::{SetSettings, WorktreeSettings};
 use helm_store::Store;
 use tokio::sync::oneshot;
 
@@ -40,6 +41,55 @@ fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Waits for the turn of `conversation_id` to end, allowing whatever the
+/// agent asks for.
+async fn finish_turn(
+    client: &CoreClient,
+    notifications: &mut tokio::sync::mpsc::UnboundedReceiver<
+        helm_protocol::core::RpcNotification,
+    >,
+    conversation_id: &ConversationId,
+) -> TurnEnd {
+    let turn = async {
+        loop {
+            let notification =
+                notifications.recv().await.expect("core stays connected");
+            let Ok(CoreEvent::ChatItem(item)) =
+                CoreEvent::try_from(notification)
+            else {
+                continue;
+            };
+            if &item.conversation_id != conversation_id {
+                continue;
+            }
+            match ChatContent::try_from(&item) {
+                Ok(ChatContent::Permission(request))
+                    if request.outcome.is_none() =>
+                {
+                    let allow = request
+                        .options
+                        .iter()
+                        .find(|choice| choice.kind.starts_with("allow"))
+                        .map(|choice| choice.option_id.clone());
+                    client
+                        .call(RespondPermission {
+                            conversation_id: conversation_id.clone(),
+                            request_id: request.request_id.clone(),
+                            option_id: allow,
+                        })
+                        .await
+                        .expect("permission answered");
+                }
+                Ok(ChatContent::TurnEnd(end)) => return end,
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(TURN, turn)
+        .await
+        .expect("the agent finished in time")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -165,45 +215,7 @@ async fn a_task_runs_in_its_own_worktree() {
     assert!(worktree.starts_with(paths.worktrees()), "{worktree:?}");
     assert_eq!(git(&worktree, &["branch", "--show-current"]), branch);
 
-    // Wait for the turn, allowing whatever the agent asks for.
-    let turn = async {
-        loop {
-            let notification =
-                notifications.recv().await.expect("core stays connected");
-            let Ok(CoreEvent::ChatItem(item)) =
-                CoreEvent::try_from(notification)
-            else {
-                continue;
-            };
-            if item.conversation_id != conversation_id {
-                continue;
-            }
-            match ChatContent::try_from(&item) {
-                Ok(ChatContent::Permission(request))
-                    if request.outcome.is_none() =>
-                {
-                    let allow = request
-                        .options
-                        .iter()
-                        .find(|choice| choice.kind.starts_with("allow"))
-                        .map(|choice| choice.option_id.clone());
-                    client
-                        .call(RespondPermission {
-                            conversation_id: conversation_id.clone(),
-                            request_id: request.request_id.clone(),
-                            option_id: allow,
-                        })
-                        .await
-                        .expect("permission answered");
-                }
-                Ok(ChatContent::TurnEnd(end)) => return end,
-                _ => {}
-            }
-        }
-    };
-    let end = tokio::time::timeout(TURN, turn)
-        .await
-        .expect("the agent finished in time");
+    let end = finish_turn(&client, &mut notifications, &conversation_id).await;
     assert!(
         worktree.join("hello.txt").exists(),
         "the agent wrote hello.txt in the worktree ({end:?})"
@@ -329,6 +341,59 @@ async fn a_task_runs_in_its_own_worktree() {
         branch,
         "the branch is kept"
     );
+
+    // 5. With a worktree folder set and auto-cleaning on, a task that
+    //    ends with nothing to lose takes its worktree away by itself.
+    let trees = home.join("trees");
+    client
+        .call(SetSettings {
+            worktree: Some(WorktreeSettings {
+                root: Some(trees.clone()),
+                auto_clean: true,
+            }),
+            ..SetSettings::default()
+        })
+        .await
+        .expect("worktree settings");
+    client
+        .call(
+            UpdateTask::builder()
+                .id(after.id.clone())
+                .body("Reply with the single word ok. Do not run any command and do not change any file.")
+                .build(),
+        )
+        .await
+        .expect("quiet task");
+    let started = client
+        .call(StartTask {
+            id: after.id.clone(),
+            mode: StartMode::Direct,
+        })
+        .await
+        .expect("dependent task starts");
+    let quiet_id = started.conversation_id.clone().expect("a conversation");
+    let quiet = client
+        .call(ListConversations {
+            project_id: Some(project.id.clone()),
+        })
+        .await
+        .expect("conversations")
+        .into_iter()
+        .find(|c| c.id == quiet_id)
+        .expect("listed");
+    let quiet_tree =
+        std::path::PathBuf::from(quiet.worktree.expect("a worktree"));
+    assert!(quiet_tree.starts_with(&trees), "{quiet_tree:?}");
+    finish_turn(&client, &mut notifications, &quiet_id).await;
+    assert!(quiet_tree.exists(), "kept while the task runs");
+    client
+        .call(MoveTask {
+            id: after.id.clone(),
+            status: TaskStatus::Done,
+        })
+        .await
+        .expect("done");
+    assert!(!quiet_tree.exists(), "auto-cleaned once done");
 
     drop(client);
     let _ = stop_core.send(());

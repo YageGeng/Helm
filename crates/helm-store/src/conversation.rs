@@ -435,4 +435,99 @@ impl Store {
         self.update_conversation(id, "branch = ?", branch.to_owned())
             .await
     }
+
+    /// Archives a conversation (`true`) or brings it back, and returns it.
+    pub async fn set_conversation_archived(
+        &self,
+        id: &ConversationId,
+        archived: bool,
+    ) -> Result<Conversation, StoreError> {
+        tracing::info!("conversation {} archived: {}", id, archived);
+        self.update_conversation(id, "archived_at = ?", archived.then(now_ms))
+            .await?;
+        self.existing_conversation(id).await
+    }
+
+    /// Archived conversations, newest archived first.
+    pub async fn list_archived_conversations(
+        &self,
+    ) -> Result<Vec<Conversation>, StoreError> {
+        logged(
+            "listing archived conversations",
+            sqlx::query_as(
+                "SELECT * FROM conversations WHERE archived_at IS NOT NULL
+                 ORDER BY archived_at DESC",
+            )
+            .fetch_all(&self.pool)
+            .await,
+        )
+    }
+
+    /// Deletes a conversation with everything said in it, and with the
+    /// conversations it started (delegations, team members, speakers) all
+    /// the way down, which would otherwise surface on their own; returns
+    /// every one deleted.
+    pub async fn delete_conversation(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Vec<ConversationId>, StoreError> {
+        let deleted: Vec<ConversationId> = logged(
+            "deleting a conversation",
+            sqlx::query_scalar(
+                "WITH RECURSIVE tree(id) AS (
+                     SELECT id FROM conversations WHERE id = ?
+                     UNION ALL
+                     SELECT c.id FROM conversations c
+                     JOIN tree ON c.parent_id = tree.id
+                 )
+                 DELETE FROM conversations WHERE id IN (SELECT id FROM tree)
+                 RETURNING id",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await,
+        )?;
+        if deleted.is_empty() {
+            tracing::warn!("conversation {} not found for deleting", id);
+            return Err(StoreError::NotFound(format!("conversation {id}")));
+        }
+        tracing::info!(
+            "deleted conversation {} with {} it started",
+            id,
+            deleted.len() - 1
+        );
+        Ok(deleted)
+    }
+
+    /// Archives every conversation whose last message (or start, with
+    /// none) is older than `before`, and returns them. Kept: busy ones,
+    /// pinned ones, and task runs or conversations a task points at.
+    pub async fn archive_stale_conversations(
+        &self,
+        before: i64,
+    ) -> Result<Vec<ConversationId>, StoreError> {
+        let ids: Vec<ConversationId> = logged(
+            "archiving stale conversations",
+            sqlx::query_scalar(
+                "UPDATE conversations SET archived_at = ?
+                 WHERE archived_at IS NULL AND pinned = 0
+                   AND status IN ('idle', 'failed') AND kind != 'task'
+                   AND NOT EXISTS (SELECT 1 FROM tasks
+                                   WHERE tasks.conversation_id = conversations.id)
+                   AND COALESCE((SELECT created_at FROM chat_items
+                                 WHERE conversation_id = conversations.id
+                                 ORDER BY seq DESC LIMIT 1),
+                                created_at) < ?
+                 RETURNING id",
+            )
+            .bind(now_ms())
+            .bind(before)
+            .fetch_all(&self.pool)
+            .await,
+        )?;
+        if !ids.is_empty() {
+            tracing::info!("archived {} stale conversations", ids.len());
+        }
+        Ok(ids)
+    }
 }

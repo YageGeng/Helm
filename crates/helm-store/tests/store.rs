@@ -796,3 +796,100 @@ async fn schedules_are_claimed_once_and_keep_their_latest_run() {
     );
     assert!(!store.delete_schedule(&due.id).await.unwrap());
 }
+
+#[tokio::test]
+async fn only_quiet_idle_chats_are_archived_and_archived_ones_can_go() {
+    let (store, _) = open("archive").await;
+    let project = project(&store).await;
+    let chat = || {
+        NewConversation::builder()
+            .kind(ConversationKind::Chat)
+            .project_id(project.id.clone())
+            .agent_id("codex-acp")
+            .build()
+    };
+    let quiet = store.create_conversation(chat()).await.unwrap();
+    store
+        .append_chat_item(&quiet.id, message("old"))
+        .await
+        .unwrap();
+    let running = store.create_conversation(chat()).await.unwrap();
+    store
+        .set_conversation_status(&running.id, ConversationStatus::Running)
+        .await
+        .unwrap();
+    let task = store
+        .create_task(new_task(&project, "work", Vec::new()))
+        .await
+        .unwrap();
+    let (_, run) = store
+        .start_task(
+            &task.id,
+            NewConversation::builder()
+                .kind(ConversationKind::Task)
+                .project_id(project.id.clone())
+                .agent_id("codex-acp")
+                .build(),
+            "/wt/work",
+            "helm/work",
+            "abc",
+        )
+        .await
+        .unwrap();
+    // Everything above is older than the cutoff; this one talks after it.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let cutoff = helm_store::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let recent = store.create_conversation(chat()).await.unwrap();
+    store
+        .append_chat_item(&recent.id, message("new"))
+        .await
+        .unwrap();
+
+    let archived = store.archive_stale_conversations(cutoff).await.unwrap();
+    assert_eq!(
+        archived,
+        std::slice::from_ref(&quiet.id),
+        "running {} task {}",
+        running.id,
+        run.id
+    );
+    let listed = store.list_conversations(Some(&project.id)).await.unwrap();
+    assert!(listed.iter().all(|c| c.id != quiet.id), "out of the list");
+    let held = store.list_archived_conversations().await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(held[0].archived_at.is_some());
+
+    let back = store
+        .set_conversation_archived(&quiet.id, false)
+        .await
+        .unwrap();
+    assert_eq!(back.archived_at, None);
+    store
+        .set_conversation_archived(&quiet.id, true)
+        .await
+        .unwrap();
+    // A delegation it started goes with it, rather than surfacing alone.
+    let child = store
+        .create_conversation(
+            NewConversation::builder()
+                .kind(ConversationKind::Chat)
+                .project_id(project.id.clone())
+                .agent_id("codex-acp")
+                .parent_id(quiet.id.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+    let deleted = store.delete_conversation(&quiet.id).await.unwrap();
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+    assert!(store.conversation(&quiet.id).await.unwrap().is_none());
+    assert!(store.conversation(&child.id).await.unwrap().is_none());
+    assert!(
+        store
+            .list_archived_conversations()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

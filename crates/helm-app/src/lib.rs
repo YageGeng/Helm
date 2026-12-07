@@ -100,6 +100,7 @@ enum Icon {
     Play,
     Check,
     Trash,
+    Archive,
     Book,
     Pencil,
     Globe,
@@ -133,6 +134,7 @@ impl Icon {
             Self::Play => include_str!("../icons/play.svg"),
             Self::Check => include_str!("../icons/check.svg"),
             Self::Trash => include_str!("../icons/trash.svg"),
+            Self::Archive => include_str!("../icons/archive.svg"),
             Self::Book => include_str!("../icons/book.svg"),
             Self::Pencil => include_str!("../icons/pencil.svg"),
             Self::Globe => include_str!("../icons/globe.svg"),
@@ -233,6 +235,9 @@ struct Workspace {
     /// The settings page's open section.
     #[builder(default = signal(Default::default()))]
     settings_section: Signal<preferences::SettingsSection>,
+    /// The 会话 section's archive and typed worktree folder.
+    #[builder(default = preferences::ArchiveShelf::builder().build())]
+    shelf: preferences::ArchiveShelf,
     #[builder(default = signal(CoreState::Connecting))]
     core: Signal<CoreState>,
     #[builder(default = signal(Vec::new()))]
@@ -868,7 +873,7 @@ impl Workspace {
         conversation: ReadSignal<Conversation>,
     ) -> impl IntoElement {
         let id = conversation.with_untracked(|c| c.id.clone());
-        let beside = id.clone();
+        let (beside, shelved) = (id.clone(), id.clone());
         let splittable = conversation.with_untracked(|c| {
             c.kind == helm_protocol::model::ConversationKind::Chat
         });
@@ -928,17 +933,46 @@ impl Workspace {
                             .text_size(px(SMALL))
                             .text_color(token("text-3")),
                     )
-                    .child(when(splittable, move || {
-                        let beside = beside.clone();
-                        let title =
-                            conversation.with_untracked(Titled::shown_title);
-                        let label = t!("在旁边打开：%{title}", title = title);
-                        ui::tool(Icon::Inspector, label, 20.0, move || {
-                            self.open_beside(beside.clone())
-                        })
-                        .opacity(0.0)
-                        .group_hover(|s| s.opacity(1.0))
-                    })),
+                    .child(
+                        view()
+                            .flex_row()
+                            .opacity(0.0)
+                            .group_hover(|s| s.opacity(1.0))
+                            .child(when(splittable, move || {
+                                let beside = beside.clone();
+                                let title = conversation
+                                    .with_untracked(Titled::shown_title);
+                                let label =
+                                    t!("在旁边打开：%{title}", title = title);
+                                ui::tool(
+                                    Icon::Inspector,
+                                    label,
+                                    20.0,
+                                    move || self.open_beside(beside.clone()),
+                                )
+                            }))
+                            // A busy agent is never archived mid-turn.
+                            .child(when(
+                                move || {
+                                    conversation.with(|c| !c.status.is_busy())
+                                },
+                                move || {
+                                    let shelved = shelved.clone();
+                                    let title = conversation
+                                        .with_untracked(Titled::shown_title);
+                                    ui::tool(
+                                        Icon::Archive,
+                                        t!("归档：%{title}", title = title),
+                                        20.0,
+                                        move || {
+                                            self.archive_conversation(
+                                                shelved.clone(),
+                                            )
+                                        },
+                                    )
+                                },
+                            )),
+                    ),
             )
     }
 
