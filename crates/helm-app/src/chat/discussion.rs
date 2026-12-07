@@ -15,6 +15,7 @@ use nsh_core::t;
 
 use super::ChatPane;
 use super::markdown;
+use crate::ui::Boxed;
 use crate::ui::{self, Tone};
 use crate::{BODY, Icon, SMALL, Workspace, token};
 
@@ -177,6 +178,7 @@ impl Workspace {
                 .placeholder(t!(name))
                 .text_size(px(SMALL))
                 .flex_1()
+                .boxed()
                 .value(read(pick))
                 .on_change(move |text: &str| {
                     write(&|speaker| put(speaker, text.to_owned()))
@@ -303,6 +305,7 @@ impl Workspace {
                                         .placeholder(t!("群聊标题（可不填）"))
                                         .text_size(px(BODY))
                                         .w_full()
+                                        .boxed()
                                         .value(move || {
                                             draft.with(|d| {
                                                 d.as_ref()
@@ -545,8 +548,6 @@ impl ChatPane {
             summary,
             ..
         } = speech;
-        let letter: String =
-            name.chars().next().map(String::from).unwrap_or_default();
         let words = text_view()
             .markdown(move || {
                 Some(SharedString::from(markdown::hard_breaks(&said)))
@@ -587,20 +588,10 @@ impl ChatPane {
                     .items_center()
                     .gap(px(8.0))
                     .label(t!("发言：%{name}", name = name))
-                    .child(
-                        view()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(12.0))
-                            .items_center()
-                            .justify_center()
-                            .bg(token("fill-2"))
-                            .child(
-                                text(letter)
-                                    .text_size(px(SMALL))
-                                    .font_weight(FontWeight::MEDIUM),
-                            ),
-                    )
+                    .child({
+                        let name = name.clone();
+                        ui::avatar(move || name.clone(), 24.0)
+                    })
                     .child(
                         text(name)
                             .text_size(px(BODY))

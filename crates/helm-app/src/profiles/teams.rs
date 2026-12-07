@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 use nsh_core::t;
 
 use crate::chat::state_label;
+use crate::ui::Boxed;
 use crate::ui::{self, Tone};
 use crate::{BODY, Icon, SMALL, Workspace, token};
 
@@ -187,10 +188,18 @@ impl Workspace {
             .gap(px(16.0))
             .child(when(
                 move || my_agents.teams.with(Vec::is_empty),
-                || {
-                    ui::empty_note(t!(
-                        "还没有团队。新建一个：一位队长带两到五位成员，一起完成一个任务。"
-                    ))
+                move || {
+                    ui::empty_state(
+                        Icon::Squad,
+                        t!("还没有团队"),
+                        t!("新建一个：一位队长带两到五位成员，一起完成一个任务。"),
+                        ui::button(
+                            t!("新建团队"),
+                            Some(Icon::Plus),
+                            Tone::Plain,
+                            move || self.open_team_editor(None),
+                        ),
+                    )
                 },
             ))
             .child(
@@ -343,6 +352,7 @@ impl Workspace {
             .placeholder(t!(name))
             .text_size(px(BODY))
             .w_full()
+            .boxed()
             .value(move || {
                 editor.with(|d| d.as_ref().map(&read).unwrap_or_default())
             })
@@ -391,6 +401,7 @@ impl Workspace {
                     .placeholder(t!(name))
                     .text_size(px(SMALL))
                     .flex_1()
+                    .boxed()
                     .value(read(pick))
                     .on_change(move |text: &str| {
                         write(&|member| put(member, text.to_owned()))

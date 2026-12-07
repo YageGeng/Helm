@@ -155,26 +155,7 @@ impl ChatPane {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        view()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(12.0))
-                            .items_center()
-                            .justify_center()
-                            .bg(token("fill-2"))
-                            .child(
-                                text(move || {
-                                    name()
-                                        .chars()
-                                        .next()
-                                        .map(String::from)
-                                        .unwrap_or_default()
-                                })
-                                .text_size(px(SMALL))
-                                .font_weight(FontWeight::MEDIUM),
-                            ),
-                    )
+                    .child(ui::avatar(name, 24.0))
                     .child(
                         text(name)
                             .text_size(px(BODY))

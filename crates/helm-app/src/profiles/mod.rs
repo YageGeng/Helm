@@ -184,10 +184,18 @@ impl Workspace {
                     !my_agents.teams_tab.get()
                         && my_agents.profiles.with(Vec::is_empty)
                 },
-                || {
-                    ui::empty_note(t!(
-                        "还没有智能体。新建一个，给它起名字、写好角色，以后用它开会话。"
-                    ))
+                move || {
+                    ui::empty_state(
+                        Icon::Squad,
+                        t!("还没有智能体"),
+                        t!("新建一个，给它起名字、写好角色，以后用它开会话。"),
+                        ui::button(
+                            t!("新建智能体"),
+                            Some(Icon::Plus),
+                            Tone::Plain,
+                            move || self.open_profile_editor(None),
+                        ),
+                    )
                 },
             ))
             .child(when(

@@ -15,6 +15,7 @@ use typed_builder::TypedBuilder;
 
 use super::time::WEEKDAYS;
 use super::{LocalTime, When};
+use crate::ui::Boxed;
 use crate::ui::{self, Tone};
 use crate::{BODY, Icon, SMALL, Workspace, token};
 
@@ -253,6 +254,7 @@ impl Workspace {
             .label(t!(name))
             .placeholder(t!(name))
             .text_size(px(BODY))
+            .boxed()
             .value(move || {
                 editor.with(|d| d.as_ref().map(&read).unwrap_or_default())
             })
@@ -285,32 +287,6 @@ impl Workspace {
             },
         )
     }
-
-    /// A named row of the editor.
-    fn editor_row(
-        name: &'static str,
-        body: impl IntoElement,
-    ) -> impl IntoElement {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                text(t!(name))
-                    .w(px(56.0))
-                    .text_size(px(SMALL))
-                    .text_color(token("text-muted")),
-            )
-            .child(
-                view()
-                    .flex_1()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(body),
-            )
-    }
-
     /// Agent and project chips of a new-chat schedule.
     fn editor_target(self) -> impl IntoElement {
         let agents = each(
@@ -349,8 +325,8 @@ impl Workspace {
         );
         view()
             .gap(px(8.0))
-            .child(Self::editor_row("智能体", agents))
-            .child(Self::editor_row(
+            .child(ui::form_row("智能体", agents))
+            .child(ui::form_row(
                 "项目",
                 view()
                     .flex_row()
@@ -381,7 +357,7 @@ impl Workspace {
             .child(when(
                 move || !message(),
                 move || {
-                    Self::editor_row(
+                    ui::form_row(
                         "何时",
                         ui::segmented(
                             &CADENCES,
@@ -400,7 +376,7 @@ impl Workspace {
             .child(when(
                 is(&[Cadence::Daily, Cadence::Weekdays, Cadence::Weekly]),
                 move || {
-                    Self::editor_row(
+                    ui::form_row(
                         "时间",
                         self.draft_input(
                             "时间",
@@ -412,7 +388,7 @@ impl Workspace {
                 },
             ))
             .child(when(is(&[Cadence::Weekly]), move || {
-                Self::editor_row(
+                ui::form_row(
                     "星期",
                     view().flex_row().gap(px(6.0)).children(WEEKDAYS.map(
                         |(day, name)| {
@@ -435,7 +411,7 @@ impl Workspace {
                 )
             }))
             .child(when(is(&[Cadence::Hourly]), move || {
-                Self::editor_row(
+                ui::form_row(
                     "间隔",
                     view().flex_row().gap(px(6.0)).children(
                         ScheduleSpec::HOURLY_STEPS.map(|every| {
@@ -449,7 +425,7 @@ impl Workspace {
                 )
             }))
             .child(when(is(&[Cadence::Once]), move || {
-                Self::editor_row(
+                ui::form_row(
                     "日期时间",
                     self.draft_input(
                         "日期时间",

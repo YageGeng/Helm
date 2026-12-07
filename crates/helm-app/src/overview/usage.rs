@@ -246,58 +246,139 @@ impl Workspace {
         let height = move |tokens: i64| {
             px(CHART_HEIGHT * tokens as f32 / busiest() as f32)
         };
+        // Labelled every day in a short range, weekly in a long one.
+        let every = move || {
+            if usage.read(|summary| summary.days.len()) > 14 {
+                7
+            } else {
+                1
+            }
+        };
+        let legend = |caption: String, opacity: f32| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded(px(2.0))
+                        .bg(move || theme().primary.opacity(opacity)),
+                )
+                .child(
+                    text(caption)
+                        .text_size(px(SMALL))
+                        .text_color(token("text-muted")),
+                )
+        };
         ui::card_section(
             t!("每天的 token"),
             view()
-                .h(px(CHART_HEIGHT))
-                .flex_row()
-                .gap(px(2.0))
-                .child(each(
-                    move || usage.read(|summary| summary.days.clone()),
-                    |day: &DayUsage| day.day.clone(),
-                    move |day, _| {
-                        let shown = move || {
-                            day.with(|day| {
-                                t!(
-                                    "%{day}：输入 %{input}，输出 %{output}",
-                                    day = day.day,
-                                    input = Tokens(day.totals.input_tokens),
-                                    output = Tokens(day.totals.output_tokens)
-                                )
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            text(move || {
+                                t!("最多 %{n}", n = Tokens(busiest()))
                             })
-                        };
-                        // Full height, bars at its foot: an empty day is
-                        // still a column to hover and read.
-                        view()
                             .flex_1()
-                            .h_full()
-                            .min_w(px(2.0))
-                            .justify_end()
-                            .label(move || SharedString::from(shown()))
-                            .child(
-                                view()
-                                    .h(move || {
-                                        height(
-                                            day.with(|d| {
-                                                d.totals.output_tokens
-                                            }),
-                                        )
-                                    })
-                                    .rounded_t(px(2.0))
-                                    .bg(move || theme().primary),
-                            )
-                            .child(
-                                view()
-                                    .h(move || {
-                                        height(
-                                            day.with(|d| d.totals.input_tokens),
-                                        )
-                                    })
-                                    .bg(move || theme().primary.opacity(0.45)),
-                            )
-                    },
-                )),
+                            .text_size(px(SMALL))
+                            .text_color(token("text-3")),
+                        )
+                        .child(legend(t!("输入"), 0.45))
+                        .child(legend(t!("输出"), 1.0)),
+                )
+                .child(
+                    view()
+                        .h(px(CHART_HEIGHT + 18.0))
+                        .flex_row()
+                        .gap(px(2.0))
+                        .border_b_1()
+                        .border_b_color(move || theme().border)
+                        .child(each(
+                            move || {
+                                usage.read(|summary| {
+                                    summary
+                                        .days
+                                        .iter()
+                                        .cloned()
+                                        .enumerate()
+                                        .collect::<Vec<_>>()
+                                })
+                            },
+                            |(_, day): &(usize, DayUsage)| day.day.clone(),
+                            move |row, _| self.day_column(row, height, every),
+                        )),
+                ),
         )
+    }
+
+    /// One day of the chart: a slim bar, input under output, over the
+    /// day's date when it is one of every `every`th.
+    fn day_column(
+        self,
+        row: ReadSignal<(usize, DayUsage)>,
+        height: impl Fn(i64) -> Points + Copy + 'static,
+        every: impl Fn() -> usize + Copy + 'static,
+    ) -> impl IntoElement {
+        let day =
+            move |read: fn(&DayUsage) -> i64| row.with(|(_, day)| read(day));
+        let shown = move || {
+            row.with(|(_, day)| {
+                t!(
+                    "%{day}：输入 %{input}，输出 %{output}",
+                    day = day.day,
+                    input = Tokens(day.totals.input_tokens),
+                    output = Tokens(day.totals.output_tokens)
+                )
+            })
+        };
+        // Full height, bars at its foot: an empty day is still a column to
+        // hover and read.
+        view()
+            .flex_1()
+            .h_full()
+            .min_w(px(2.0))
+            .items_center()
+            .justify_end()
+            .gap(px(4.0))
+            .label(move || SharedString::from(shown()))
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(28.0))
+                    .child(
+                        view()
+                            .h(move || height(day(|d| d.totals.output_tokens)))
+                            .rounded_t(px(3.0))
+                            .bg(move || theme().primary),
+                    )
+                    .child(
+                        view()
+                            .h(move || height(day(|d| d.totals.input_tokens)))
+                            .bg(move || theme().primary.opacity(0.45)),
+                    ),
+            )
+            .child(
+                text(move || {
+                    row.with(|(index, day)| {
+                        // `YYYY-MM-DD` shown as `MM-DD`.
+                        if index % every() == 0 {
+                            day.day.get(5..).unwrap_or(&day.day).to_owned()
+                        } else {
+                            String::new()
+                        }
+                    })
+                })
+                .h(px(14.0))
+                .text_size(px(10.0))
+                .tabular_nums()
+                .text_color(token("text-3")),
+            )
     }
 
     /// Use per agent and model.

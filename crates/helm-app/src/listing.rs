@@ -237,6 +237,30 @@ impl Workspace {
             )
     }
 
+    /// `conversation`'s mark as a badge on the corner of its agent's
+    /// avatar: nothing while it is idle and read, so only news shows.
+    pub(crate) fn status_badge(
+        self,
+        conversation: ReadSignal<Conversation>,
+    ) -> impl IntoElement {
+        when(
+            move || {
+                conversation.with(|c| Mark::of(c.status, c.unread).is_some())
+            },
+            move || {
+                view()
+                    .absolute()
+                    .right(px(-3.0))
+                    .bottom(px(-3.0))
+                    .p(px(1.5))
+                    .rounded(px(8.0))
+                    // The row under it may be raised: match the surface.
+                    .bg(token("surface"))
+                    .child(self.status_mark(conversation))
+            },
+        )
+    }
+
     /// When `conversation` last changed, relative to now.
     pub(crate) fn ago(self, conversation: ReadSignal<Conversation>) -> String {
         let elapsed = self.now.get() - conversation.with(|c| c.updated_at);

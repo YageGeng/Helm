@@ -886,14 +886,14 @@ impl Workspace {
             .on_press(move || self.open_conversation(id.clone()))
             .flex_row()
             .gap(px(10.0))
-            .child(
+            .child({
+                let agent = conversation.with_untracked(|c| c.agent_id.clone());
                 view()
-                    .w(px(16.0))
-                    .h(px(20.0))
-                    .items_center()
-                    .justify_center()
-                    .child(self.status_mark(conversation)),
-            )
+                    .relative()
+                    .mt(px(2.0))
+                    .child(ui::avatar(move || self.agent_called(&agent), 24.0))
+                    .child(self.status_badge(conversation))
+            })
             .child(
                 view()
                     .flex_1()

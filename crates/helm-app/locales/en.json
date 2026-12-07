@@ -428,5 +428,17 @@
   "默认 Agent": "Default agent",
   "新建会话、任务和群聊时先选中的 agent": "The agent picked first for new conversations, tasks and discussions",
   "中文": "中文",
-  "English": "English"
+  "English": "English",
+  "暂无": "None",
+  "新建第一个任务": "New first task",
+  "%{n} 个操作": "%{n} actions",
+  "执行了 %{n} 个操作": "Ran %{n} actions",
+  "%{n} 个失败": "%{n} failed",
+  "最多 %{n}": "Peak %{n}",
+  "输入": "Input",
+  "输出": "Output",
+  "还没有团队": "No teams yet",
+  "新建一个：一位队长带两到五位成员，一起完成一个任务。": "Make one: a leader and two to five members carry out a task together.",
+  "还没有智能体": "No agents yet",
+  "新建一个，给它起名字、写好角色，以后用它开会话。": "Make one: give it a name and a role, then start conversations with it."
 }

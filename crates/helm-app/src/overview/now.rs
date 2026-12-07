@@ -5,6 +5,7 @@
 use helm_protocol::model::{Conversation, ConversationStatus};
 use helm_protocol::schedule::Schedule;
 use nsh_base::theme;
+use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
@@ -36,6 +37,17 @@ impl Section {
             Self::Unread => t!("未读"),
             Self::Running => t!("运行中"),
             Self::Next => t!("接下来"),
+        }
+    }
+
+    /// Its color, which its figure shows when it holds anything: the
+    /// same colors the conversation status dots use.
+    fn hue(self) -> AdaptiveColor {
+        match self {
+            Self::Mine => token("warning")(),
+            Self::Unread => theme().primary,
+            Self::Running => token("status-running")(),
+            Self::Next => token("info")(),
         }
     }
 
@@ -219,15 +231,36 @@ impl Workspace {
                 })
             })
             .child(
-                text(section.caption())
-                    .text_size(px(SMALL))
-                    .text_color(token("text-muted")),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(move || section.hue()),
+                    )
+                    .child(
+                        text(section.caption())
+                            .text_size(px(SMALL))
+                            .text_color(token("text-muted")),
+                    ),
             )
             .child(
                 text(move || held.with(Held::len).to_string())
-                    .text_size(px(22.0))
+                    .text_size(px(24.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .tabular_nums(),
+                    .tabular_nums()
+                    // Colored only while there is something to see.
+                    .text_color(move || {
+                        if held.with(Held::len) > 0 {
+                            section.hue()
+                        } else {
+                            theme().foreground
+                        }
+                    }),
             )
             .child(
                 text(move || held.with(|held| self.figure_foot(section, held)))

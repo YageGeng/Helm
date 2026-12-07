@@ -12,6 +12,7 @@ use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 use nsh_core::t;
 
+use crate::ui::Boxed;
 use crate::ui::{self, Tone};
 use crate::{BODY, Icon, SMALL, Workspace, token};
 
@@ -115,6 +116,7 @@ impl Workspace {
             .placeholder(t!(name))
             .text_size(px(BODY))
             .w_full()
+            .boxed()
             .value(move || {
                 editor.with(|d| d.as_ref().map(&read).unwrap_or_default())
             })
@@ -125,31 +127,6 @@ impl Workspace {
                     }
                 })
             })
-    }
-
-    /// A named row of the editor.
-    fn profile_row(
-        name: &'static str,
-        body: impl IntoElement,
-    ) -> impl IntoElement {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                text(t!(name))
-                    .w(px(56.0))
-                    .text_size(px(SMALL))
-                    .text_color(token("text-muted")),
-            )
-            .child(
-                view()
-                    .flex_1()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(body),
-            )
     }
 
     /// The agent chips: the installed ones.
@@ -267,11 +244,11 @@ impl Workspace {
                                     .multiline(true)
                                     .min_h(px(140.0)),
                                 )
-                                .child(Self::profile_row(
+                                .child(ui::form_row(
                                     "Agent",
                                     self.profile_agents(),
                                 ))
-                                .child(Self::profile_row(
+                                .child(ui::form_row(
                                     "模式",
                                     ui::segmented(
                                         &MODES,
@@ -291,7 +268,7 @@ impl Workspace {
                                         },
                                     ),
                                 ))
-                                .child(Self::profile_row(
+                                .child(ui::form_row(
                                     "侧栏",
                                     ui::chip(
                                         t!("置顶"),

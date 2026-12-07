@@ -69,11 +69,8 @@ fn profiles_are_edited_pinned_started_and_archived() {
     // Archived, it leaves the page and the sidebar.
     app.press("text:智能体").expect("agents page again");
     app.press("label:归档：Reviewer").expect("archived");
-    app.wait_for_within(
-        "text:还没有智能体。新建一个，给它起名字、写好角色，以后用它开会话。",
-        LOAD,
-    )
-    .expect("empty note");
+    app.wait_for_within("text:还没有智能体", LOAD)
+        .expect("empty state");
     app.wait_for_gone("label:智能体：Reviewer", LOAD)
         .expect("unpinned");
 }

@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 use nsh_core::t;
 use typed_builder::TypedBuilder;
 
+use crate::ui::Boxed;
 use crate::ui::{self, Tone};
 use crate::{BODY, Icon, Route, SMALL, TITLE_BAR, Workspace, token};
 
@@ -273,13 +274,22 @@ impl Workspace {
     /// created task empties it.
     pub(crate) fn open_task_form(self) {
         self.task_notice.set(None);
-        if self
-            .task_draft
-            .with_untracked(|draft| draft.agent_id.is_none())
-        {
-            let agent_id = self.default_agent();
-            self.task_draft.update(|draft| draft.agent_id = agent_id);
-        }
+        let agent_id = self.default_agent();
+        // With one project there is nothing to choose.
+        let only = self.projects.with_untracked(|projects| {
+            match projects.as_slice() {
+                [project] => Some(project.id.clone()),
+                _ => None,
+            }
+        });
+        self.task_draft.update(|draft| {
+            if draft.agent_id.is_none() {
+                draft.agent_id = agent_id;
+            }
+            if draft.project_id.is_none() {
+                draft.project_id = only;
+            }
+        });
         self.task_form_open.set(true);
     }
 
@@ -430,19 +440,36 @@ impl Workspace {
                         ))
                         .child(when(
                             move || count() == 0,
-                            || {
-                                view()
+                            move || {
+                                // The first column offers the first step.
+                                let pending = status == TaskStatus::Pending;
+                                let empty = view()
                                     .h(px(64.0))
+                                    .flex_row()
                                     .items_center()
                                     .justify_center()
+                                    .gap(px(6.0))
                                     .rounded(px(12.0))
                                     .border_1()
                                     .border_dashed()
                                     .border_color(token("border-2"))
+                                    .text_color(token("text-3"));
+                                if !pending {
+                                    return empty.child(
+                                        text(t!("暂无")).text_size(px(SMALL)),
+                                    );
+                                }
+                                empty
+                                    .hover(|s| {
+                                        s.bg(token("surface"))
+                                            .text_color(move || theme().primary)
+                                    })
+                                    .label(t!("新建第一个任务"))
+                                    .on_press(move || self.open_task_form())
+                                    .child(Icon::Plus.sized(14.0))
                                     .child(
-                                        text(t!("空"))
-                                            .text_size(px(SMALL))
-                                            .text_color(token("text-3")),
+                                        text(t!("新建任务"))
+                                            .text_size(px(13.0)),
                                     )
                             },
                         )),
@@ -623,6 +650,7 @@ impl Workspace {
                                         .w_full()
                                         .multiline(true)
                                         .min_h(px(120.0))
+                                        .boxed()
                                         .placeholder(t!(
                                             "添加详情...（支持 Markdown）"
                                         ))
@@ -641,17 +669,17 @@ impl Workspace {
                     )
                     .child(
                         view()
-                            .px(px(24.0))
-                            .py(px(8.0))
-                            .gap(px(8.0))
-                            .child(
-                                self.form_row("项目", self.project_choices()),
-                            )
-                            .child(
-                                self.form_row("执行者", self.agent_choices()),
-                            )
-                            .child(self.form_row("团队", self.team_choices()))
-                            .child(self.form_row(
+                            .mx(px(28.0))
+                            .mb(px(16.0))
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .gap(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(token("fill"))
+                            .child(ui::form_row("项目", self.project_choices()))
+                            .child(ui::form_row("执行者", self.agent_choices()))
+                            .child(ui::form_row("团队", self.team_choices()))
+                            .child(ui::form_row(
                                 "依赖任务",
                                 self.dependency_choices(),
                             )),
@@ -809,32 +837,6 @@ impl Workspace {
                 )
             },
         )
-    }
-
-    /// A dialog row: a name, then its pills wrapping.
-    fn form_row(
-        self,
-        name: &'static str,
-        choices: impl IntoElement,
-    ) -> impl IntoElement {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                text(t!(name))
-                    .w(px(56.0))
-                    .text_size(px(SMALL))
-                    .text_color(token("text-muted")),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .flex_1()
-                    .child(choices),
-            )
     }
 
     /// Creates the drafted task, or says what is missing.

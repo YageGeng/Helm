@@ -5,6 +5,8 @@ mod delegation;
 mod discussion;
 mod markdown;
 
+use std::collections::{HashMap, HashSet};
+
 use helm_protocol::core::{
     CancelResume, CancelTurn, CoreEvent, Delivery, ForkConversation,
     ListChatItems, RespondPermission, RpcNotification, SendMessage,
@@ -103,6 +105,10 @@ pub(crate) struct ChatPane {
     /// The stream is scrolled to its end, so new items keep it there.
     #[builder(default = signal(true))]
     pinned: Signal<bool>,
+    /// The heads of the tool-call runs the user opened; seqs restart in
+    /// each conversation, so [`ChatPane::open`] clears them.
+    #[builder(default = signal(HashSet::new()))]
+    unfolded: Signal<HashSet<i64>>,
 }
 
 /// A column's loaded chat items by seq, each stamped by the write that
@@ -114,6 +120,32 @@ pub(crate) struct ChatLog {
     /// The last stamp given.
     stamp: u64,
 }
+
+/// A run of tool calls (and the thoughts between them) that the chat
+/// folds into one line, as counted for that line.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ToolRun {
+    /// Tool calls in the run.
+    calls: usize,
+    /// Of them, those still pending or running.
+    running: usize,
+    /// Of them, those that failed.
+    failed: usize,
+    /// The title of the newest call, shown beside the count.
+    last: String,
+}
+
+/// Where an item stands in a folded run.
+#[derive(Debug, Clone, PartialEq)]
+enum Fold {
+    /// The run's first item, which carries the fold line.
+    Head(ToolRun),
+    /// Any later item, with the seq of the run's head.
+    Member(i64),
+}
+
+/// Fewest tool calls a run folds at; one call reads fine on its own.
+const FOLD_AT: usize = 2;
 
 impl ChatLog {
     /// Puts `item` in its place by seq; an item already held under its seq
@@ -142,6 +174,52 @@ impl ChatLog {
             .iter()
             .map(|(stamp, item)| (item.seq, *stamp))
             .collect()
+    }
+
+    /// The items in folded runs: consecutive tool calls and thoughts with
+    /// at least [`FOLD_AT`] calls. Delegations break a run, since their
+    /// cards must stay in sight. Reads only each item's kind and a few
+    /// payload strings, so it is cheap to redo on every change.
+    fn tool_runs(&self) -> HashMap<i64, Fold> {
+        let mut folds = HashMap::new();
+        let mut run: Vec<i64> = Vec::new();
+        let mut counted = ToolRun::default();
+        let close = |run: &mut Vec<i64>,
+                     counted: &mut ToolRun,
+                     folds: &mut HashMap<i64, Fold>| {
+            if counted.calls >= FOLD_AT
+                && let Some((&head, rest)) = run.split_first()
+            {
+                folds.insert(head, Fold::Head(std::mem::take(counted)));
+                folds.extend(rest.iter().map(|&seq| (seq, Fold::Member(head))));
+            }
+            run.clear();
+            *counted = ToolRun::default();
+        };
+        for (_, item) in &self.items {
+            let field = |name: &str| {
+                item.payload
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            };
+            match item.kind.as_str() {
+                "tool_call" if !field("title").contains("agent_dispatch") => {
+                    counted.calls += 1;
+                    match field("status") {
+                        "pending" | "in_progress" => counted.running += 1,
+                        "failed" => counted.failed += 1,
+                        _ => {}
+                    }
+                    field("title").clone_into(&mut counted.last);
+                    run.push(item.seq);
+                }
+                "thought" => run.push(item.seq),
+                _ => close(&mut run, &mut counted, &mut folds),
+            }
+        }
+        close(&mut run, &mut counted, &mut folds);
+        folds
     }
 
     /// The item of `seq`.
@@ -402,6 +480,7 @@ impl ChatPane {
     pub(crate) fn open(self, id: ConversationId) {
         self.conversation.set(Some(id.clone()));
         self.pinned.set(true);
+        self.unfolded.set(HashSet::new());
         self.edit_log(|log| *log = ChatLog::default());
         self.notice.set(None);
         self.context.set(None);
@@ -613,6 +692,13 @@ impl ChatPane {
         // Found once per change of the stream, shared by the dock and the
         // composer.
         let pending = computed(move || self.pending_permission());
+        // Redone when any row changes; equal results do not redraw rows.
+        // shortcut: a full O(n) pass per streamed chunk, microseconds at a
+        // few hundred items; key it on tool rows only if long chats lag.
+        let runs = computed(move || {
+            self.chat.with(|_| ());
+            self.log.with(|log| log.tool_runs())
+        });
         view()
             .flex_1()
             .child(self.chat_header())
@@ -678,6 +764,14 @@ impl ChatPane {
                                             })
                                         })
                                     });
+                                    if matches!(
+                                        kind.as_str(),
+                                        "tool_call" | "thought"
+                                    ) {
+                                        return self.folded_row(
+                                            seq, kind, content, runs,
+                                        );
+                                    }
                                     self.chat_row(seq, &kind, content)
                                 },
                             )),
@@ -1078,6 +1172,131 @@ impl ChatPane {
             self.notice,
             |_, _| {},
         );
+    }
+
+    /// A tool call or thought that may sit in a folded run: the run's
+    /// head carries the fold line, and every item of a closed run hides.
+    fn folded_row(
+        self,
+        seq: i64,
+        kind: String,
+        content: Memo<Option<ChatContent>>,
+        runs: Memo<HashMap<i64, Fold>>,
+    ) -> AnyElement {
+        let unfolded = self.unfolded;
+        let fold = computed(move || runs.with(|runs| runs.get(&seq).cloned()));
+        let visible = move || match fold.get() {
+            None => true,
+            Some(Fold::Head(_)) => unfolded.with(|open| open.contains(&seq)),
+            Some(Fold::Member(head)) => {
+                unfolded.with(|open| open.contains(&head))
+            }
+        };
+        // A hidden member is an empty row; pulling it up by the list's gap
+        // keeps a closed run from leaving a hole.
+        let hidden =
+            move || matches!(fold.get(), Some(Fold::Member(_))) && !visible();
+        view()
+            .gap(px(12.0))
+            .mt(move || if hidden() { px(-12.0) } else { px(0.0) })
+            .child(when(
+                move || matches!(fold.get(), Some(Fold::Head(_))),
+                move || {
+                    let run = move || match fold.get() {
+                        Some(Fold::Head(run)) => run,
+                        _ => ToolRun::default(),
+                    };
+                    Self::run_line(
+                        run,
+                        move || unfolded.with(|open| open.contains(&seq)),
+                        move || {
+                            unfolded.update(|open| {
+                                if !open.remove(&seq) {
+                                    open.insert(seq);
+                                }
+                            })
+                        },
+                    )
+                },
+            ))
+            .child(when(visible, move || self.chat_row(seq, &kind, content)))
+            .into_element()
+    }
+
+    /// The line a folded run reads as: its count and newest call, a
+    /// spinner while one runs and how many failed, and a chevron.
+    fn run_line(
+        run: impl Fn() -> ToolRun + Copy + 'static,
+        open: impl Fn() -> bool + Copy + 'static,
+        toggle: impl Fn() + 'static,
+    ) -> impl IntoElement {
+        view()
+            .ml(px(-6.0))
+            .min_h(px(30.0))
+            .px(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(token("fill"))
+            .hover(|s| s.bg(token("fill-2")))
+            .label(move || {
+                SharedString::from(t!("%{n} 个操作", n = run().calls))
+            })
+            .on_press(toggle)
+            .child(
+                view()
+                    .text_color(token("text-muted"))
+                    .rotate(move || {
+                        Radians(if open() {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            0.0
+                        })
+                    })
+                    .child(Icon::ChevronRight.sized(14.0)),
+            )
+            .child(
+                view()
+                    .text_color(token("text-muted"))
+                    .child(Icon::Terminal.sized(15.0)),
+            )
+            .child(
+                text(move || t!("执行了 %{n} 个操作", n = run().calls))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_shrink_0(),
+            )
+            .child(
+                text(move || run().last)
+                    .text_size(px(SMALL))
+                    .text_color(token("text-3"))
+                    .truncate()
+                    .flex_1(),
+            )
+            .child(when(
+                move || run().failed > 0,
+                move || {
+                    text(move || t!("%{n} 个失败", n = run().failed))
+                        .text_size(px(SMALL))
+                        .text_color(move || theme().destructive)
+                },
+            ))
+            .child(when(
+                move || run().running > 0,
+                || {
+                    view()
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .rounded(px(6.0))
+                        .border_2()
+                        .border_color(move || theme().border)
+                        .border_t_color(token("status-running"))
+                        .animate_spin()
+                },
+            ))
     }
 
     /// A thought (Antumi `.chat-thought`): a fold header over the text,
@@ -1616,7 +1835,62 @@ const PIN_SLACK: f32 = 48.0;
 mod tests {
     use helm_protocol::model::{ChatItem, ConversationId};
 
-    use super::ChatLog;
+    use super::{ChatLog, Fold, ToolRun};
+
+    /// Item `seq` of `kind` with `payload`.
+    fn raw(seq: i64, kind: &str, payload: serde_json::Value) -> ChatItem {
+        ChatItem::builder()
+            .conversation_id(ConversationId("c".to_owned()))
+            .seq(seq)
+            .kind(kind.to_owned())
+            .payload(payload)
+            .created_at(0)
+            .build()
+    }
+
+    /// A tool call titled `title` in `status`.
+    fn tool(seq: i64, title: &str, status: &str) -> ChatItem {
+        raw(
+            seq,
+            "tool_call",
+            serde_json::json!({ "title": title, "status": status }),
+        )
+    }
+
+    #[test]
+    fn runs_of_tool_calls_fold_and_delegations_break_them() {
+        let mut log = ChatLog::default();
+        for item in [
+            item(1, "starting"),
+            tool(2, "ls", "completed"),
+            raw(3, "thought", serde_json::json!({ "text": "hm" })),
+            tool(4, "cat README.md", "failed"),
+            tool(5, "wc -l", "in_progress"),
+            item(6, "done"),
+            // A lone call reads fine unfolded.
+            tool(7, "pwd", "completed"),
+            item(8, "and"),
+            // A delegation's card must stay in sight.
+            tool(9, "helm: agent_dispatch", "completed"),
+            tool(10, "git status", "completed"),
+        ] {
+            log.merge(item, true);
+        }
+        let runs = log.tool_runs();
+        assert_eq!(
+            runs.get(&2),
+            Some(&Fold::Head(ToolRun {
+                calls: 3,
+                running: 1,
+                failed: 1,
+                last: "wc -l".to_owned(),
+            }))
+        );
+        for seq in [3, 4, 5] {
+            assert_eq!(runs.get(&seq), Some(&Fold::Member(2)));
+        }
+        assert_eq!(runs.len(), 4, "nothing else folds: {runs:?}");
+    }
 
     /// Item `seq` of one conversation, saying `text`.
     fn item(seq: i64, text: &str) -> ChatItem {
