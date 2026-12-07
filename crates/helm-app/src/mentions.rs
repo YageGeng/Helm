@@ -56,10 +56,10 @@ impl ChatPane {
             };
             // Agents first: only a conversation that may delegate offers
             // them (`docs/specs/M5-agents.md` §5.4).
-            let agents = if delegates {
-                self.agent_mentions(&query)
-            } else {
-                Vec::new()
+            let agents = match self.speaker_mentions(&query) {
+                Some(speakers) => speakers,
+                None if delegates => self.agent_mentions(&query),
+                None => Vec::new(),
             };
             self.mentions.set(agents.clone());
             let Some(project_id) = project_id else {

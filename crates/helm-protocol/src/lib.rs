@@ -31,6 +31,7 @@ macro_rules! string_id {
 pub mod core;
 pub mod daemon;
 pub mod delegation;
+pub mod discussion;
 pub mod model;
 pub mod profile;
 pub mod schedule;

@@ -1,5 +1,5 @@
 //! The real `codex-acp` calling Helm's tools through `helm mcp`
-//! (`docs/specs/M5-agents.md` §2, steps 5.4a-5.4f).
+//! (`docs/specs/M5-agents.md` §2, steps 5.4a-5.4g).
 //!
 //! Needs the network (npx fetches the adapter) and a local Codex login.
 
@@ -10,14 +10,17 @@ use helm_core::CoreServer;
 use helm_daemon::Server;
 use helm_protocol::HelmPaths;
 use helm_protocol::core::{
-    ClientKind, CoreEndpoint, CoreEvent, GetTeamRun, ListAgentCalls,
-    ListChatItems, ListTodos, RespondPermission, RpcNotification, SaveProfile,
-    SaveTeam, SendMessage, StartMode, StartTask,
+    CancelTurn, ClientKind, CoreEndpoint, CoreEvent, GetTeamRun,
+    ListAgentCalls, ListChatItems, ListConversations, ListTodos,
+    RespondPermission, RpcNotification, SaveProfile, SaveTeam, SendMessage,
+    StartMode, StartTask,
 };
 use helm_protocol::delegation::{CallResult, CallState};
+use helm_protocol::discussion::{NewDiscussion, Speaker, Speech};
 use helm_protocol::model::{
-    ChatContent, ConversationId, ConversationKind, NewConversation, NewProject,
-    NewTask, StopReason, TaskId, TaskStatus, TurnEnd,
+    ChatContent, ChatItem, ConversationId, ConversationKind, NewConversation,
+    NewProject, NewTask, PermissionItem, StopReason, TaskId, TaskStatus,
+    TurnEnd,
 };
 use helm_protocol::team::{TeamMember, TeamRunState};
 use helm_protocol::todo::TodoOwner;
@@ -28,6 +31,23 @@ use tokio::sync::{mpsc, oneshot};
 const TURN: Duration = Duration::from_secs(240);
 /// Longest a team may take to carry out its task.
 const TEAM_TASK: Duration = Duration::from_secs(900);
+
+/// Allows what `asked` asks for in the conversation of `item`.
+async fn allow(client: &CoreClient, item: &ChatItem, asked: &PermissionItem) {
+    let allow = asked
+        .options
+        .iter()
+        .find(|option| option.kind.starts_with("allow"))
+        .expect("an allow option");
+    client
+        .call(RespondPermission {
+            conversation_id: item.conversation_id.clone(),
+            request_id: asked.request_id.clone(),
+            option_id: Some(allow.option_id.clone()),
+        })
+        .await
+        .expect("answered");
+}
 
 /// Sends `text` to `chat`, allows any permission the agent asks for and
 /// waits for the turn's end; the end and the agent's last message.
@@ -73,19 +93,7 @@ async fn turn_end(
                 Ok(ChatContent::Permission(asked))
                     if asked.outcome.is_none() =>
                 {
-                    let allow = asked
-                        .options
-                        .iter()
-                        .find(|option| option.kind.starts_with("allow"))
-                        .expect("an allow option");
-                    client
-                        .call(RespondPermission {
-                            conversation_id: chat.clone(),
-                            request_id: asked.request_id.clone(),
-                            option_id: Some(allow.option_id.clone()),
-                        })
-                        .await
-                        .expect("answered");
+                    allow(client, &item, &asked).await;
                 }
                 Ok(ChatContent::TurnEnd(end)) => return end,
                 _ => {}
@@ -120,22 +128,9 @@ async fn until_review(
                     else {
                         continue;
                     };
-                    if asked.outcome.is_some() {
-                        continue;
+                    if asked.outcome.is_none() {
+                        allow(client, &item, &asked).await;
                     }
-                    let allow = asked
-                        .options
-                        .iter()
-                        .find(|option| option.kind.starts_with("allow"))
-                        .expect("an allow option");
-                    client
-                        .call(RespondPermission {
-                            conversation_id: item.conversation_id.clone(),
-                            request_id: asked.request_id.clone(),
-                            option_id: Some(allow.option_id.clone()),
-                        })
-                        .await
-                        .expect("answered");
                 }
                 _ => {}
             }
@@ -143,6 +138,66 @@ async fn until_review(
     })
     .await
     .expect("the team finished in time");
+}
+
+/// Allows any permission any agent asks for until discussion `chat`
+/// records a speech that `wanted` accepts; that speech.
+async fn until_speech(
+    client: &CoreClient,
+    events: &mut mpsc::UnboundedReceiver<RpcNotification>,
+    chat: &ConversationId,
+    wanted: impl Fn(&Speech) -> bool,
+) -> Speech {
+    tokio::time::timeout(TEAM_TASK, async {
+        loop {
+            let notification = events.recv().await.expect("core connected");
+            let Ok(CoreEvent::ChatItem(item)) =
+                CoreEvent::try_from(notification)
+            else {
+                continue;
+            };
+            match ChatContent::try_from(&item) {
+                Ok(ChatContent::Speech(speech))
+                    if item.conversation_id == *chat && wanted(&speech) =>
+                {
+                    return speech;
+                }
+                Ok(ChatContent::Permission(asked))
+                    if asked.outcome.is_none() =>
+                {
+                    allow(client, &item, &asked).await;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the speech came in time")
+}
+
+/// The first 100 chat items of `chat`.
+async fn items_of(client: &CoreClient, chat: &ConversationId) -> Vec<ChatItem> {
+    client
+        .call(ListChatItems {
+            conversation_id: chat.clone(),
+            after: None,
+            before: None,
+            limit: 100,
+        })
+        .await
+        .expect("items")
+}
+
+/// A codex speaker called `name`, arguing for `role`.
+fn speaker(name: &str, role: &str) -> Speaker {
+    Speaker {
+        id: String::new(),
+        name: name.to_owned(),
+        agent_id: "codex-acp".to_owned(),
+        options: serde_json::json!({}),
+        role: role.to_owned(),
+        conversation_id: None,
+    }
 }
 
 /// A codex team member called `name`, doing `role`.
@@ -457,6 +512,141 @@ async fn codex_keeps_todos_through_helm_mcp() {
     )
     .expect("the writer made team.txt");
     assert_eq!(written.trim(), "TEAM-OK");
+
+    // 5.4g: two members and a chair talk a topic over in one round; the
+    // chair sums it up. Then an `@` asks one member alone.
+    let discussion = client
+        .call(
+            NewDiscussion::builder()
+                .members(vec![
+                    speaker("Ann", "prefers tabs"),
+                    speaker("Bo", "prefers spaces"),
+                ])
+                .chair(speaker("Chair", "keeps it fair"))
+                .max_rounds(1)
+                .build(),
+        )
+        .await
+        .expect("discussion");
+    client
+        .call(
+            SendMessage::builder()
+                .conversation_id(discussion.id.clone())
+                .text(
+                    "Tabs or spaces for indentation? One short paragraph each.",
+                )
+                .build(),
+        )
+        .await
+        .expect("cycle starts");
+    // A word after the only round started comes too late for it: one
+    // more cycle takes it up, so two summaries come.
+    until_speech(&client, &mut events, &discussion.id, |s| s.round == Some(1))
+        .await;
+    client
+        .call(
+            SendMessage::builder()
+                .conversation_id(discussion.id.clone())
+                .text("Also say which one you would pick for YAML files.")
+                .build(),
+        )
+        .await
+        .expect("late word");
+    for _ in 0..2 {
+        let summary =
+            until_speech(&client, &mut events, &discussion.id, |s| s.summary)
+                .await;
+        assert_eq!(summary.name, "Chair");
+        assert!(!summary.text.trim().is_empty());
+    }
+    let items = items_of(&client, &discussion.id).await;
+    let mut spoke: Vec<String> = items
+        .iter()
+        .filter_map(|item| match ChatContent::try_from(item) {
+            Ok(ChatContent::Speech(s)) if s.round == Some(1) => Some(s.name),
+            _ => None,
+        })
+        .collect();
+    spoke.sort();
+    assert_eq!(spoke, ["Ann", "Ann", "Bo", "Bo"]);
+    client
+        .call(
+            SendMessage::builder()
+                .conversation_id(discussion.id.clone())
+                .text(
+                    "@Ann reply with exactly the word ANN-OK and nothing else.",
+                )
+                .build(),
+        )
+        .await
+        .expect("asked");
+    let answer = until_speech(&client, &mut events, &discussion.id, |s| {
+        s.round.is_none() && !s.summary
+    })
+    .await;
+    assert_eq!(answer.name, "Ann");
+    assert!(answer.text.contains("ANN-OK"), "{answer:?}");
+
+    // Cancelling a cycle while its members answer stops it: the
+    // discussion and every speaker rest, and no speech comes after.
+    client
+        .call(
+            SendMessage::builder()
+                .conversation_id(discussion.id.clone())
+                .text("80 or 100 columns per line? Think it through carefully.")
+                .build(),
+        )
+        .await
+        .expect("third cycle starts");
+    tokio::time::timeout(TURN, async {
+        loop {
+            let notification = events.recv().await.expect("core connected");
+            if let Ok(CoreEvent::ChatItem(item)) =
+                CoreEvent::try_from(notification)
+                && item.conversation_id != discussion.id
+                && item.kind == "user_message"
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a member got its prompt");
+    client
+        .call(CancelTurn {
+            conversation_id: discussion.id.clone(),
+        })
+        .await
+        .expect("cancelled");
+    let speeches = |items: &[ChatItem]| {
+        items.iter().filter(|item| item.kind == "speech").count()
+    };
+    let before = speeches(&items_of(&client, &discussion.id).await);
+    tokio::time::timeout(TURN, async {
+        loop {
+            let all = client
+                .call(ListConversations { project_id: None })
+                .await
+                .expect("conversations");
+            let busy = all.iter().any(|c| {
+                (c.id == discussion.id
+                    || c.parent_id.as_ref() == Some(&discussion.id))
+                    && c.status.is_busy()
+            });
+            if !busy {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("everyone rests after the cancel");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        speeches(&items_of(&client, &discussion.id).await),
+        before,
+        "no speech after the cancel"
+    );
 
     let _ = stop_core.send(());
     core_served.await.expect("core stops");

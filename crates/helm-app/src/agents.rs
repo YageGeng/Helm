@@ -99,6 +99,16 @@ impl Workspace {
                 move || self.chat_projects(),
             ))
             .child(self.profile_menu_rows())
+            .child(
+                view()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(token("fill")))
+                    .label(t!("新建群聊"))
+                    .on_press(move || self.open_discussion_dialog())
+                    .child(text(t!("新建群聊…")).text_size(px(13.0))),
+            )
             .child(each(
                 move || self.agents.get(),
                 |agent: &AgentInfo| agent.id.clone(),

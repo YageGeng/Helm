@@ -259,6 +259,8 @@ pub enum ChatContent {
     TurnEnd(TurnEnd),
     /// The account's quota ran out (`docs/specs/M5-accounts.md` §3.5).
     UsageLimit(UsageLimitItem),
+    /// A speaker's word in a discussion (`docs/specs/M5-agents.md` §7).
+    Speech(crate::discussion::Speech),
 }
 
 impl ChatContent {

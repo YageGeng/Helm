@@ -49,6 +49,9 @@ impl fmt::Display for Transcript<'_> {
                 ChatContent::AgentMessage { text } => {
                     writeln!(f, "## Agent\n\n{text}\n")?;
                 }
+                ChatContent::Speech(speech) => {
+                    writeln!(f, "## {}\n\n{}\n", speech.name, speech.text)?;
+                }
                 ChatContent::ToolCall(call) => {
                     writeln!(f, "- 工具：{}（{}）", call.title, call.status)?;
                 }

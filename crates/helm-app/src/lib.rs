@@ -270,6 +270,12 @@ struct Workspace {
     /// The new-task form is open.
     #[builder(default = signal(false))]
     task_form_open: Signal<bool>,
+    /// What the new-discussion dialog holds, while it is open.
+    #[builder(default = signal(None))]
+    discussion_draft: Signal<Option<chat::DiscussionDraft>>,
+    /// Why creating the discussion failed.
+    #[builder(default = signal(None))]
+    discussion_note: Signal<Option<String>>,
     /// What the new-task form holds.
     #[builder(default = signal(board::TaskDraft::builder().build()))]
     task_draft: Signal<board::TaskDraft>,
@@ -566,6 +572,10 @@ impl Workspace {
             .child(when(
                 move || self.routines.later.with(Option::is_some),
                 move || self.later_dialog(),
+            ))
+            .child(when(
+                move || self.discussion_draft.with(Option::is_some),
+                move || self.discussion_dialog(),
             ))
     }
 

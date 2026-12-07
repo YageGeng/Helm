@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
 use crate::delegation::{AgentCall, CallId, CallTarget};
+use crate::discussion::{Discussion, GetDiscussion, NewDiscussion};
 use crate::model::{
     Account, AccountId, AccountQuota, ChatItem, ConfigOption, ContextUsage,
     Conversation, ConversationId, NewConversation, NewProject, NewTask,
@@ -1161,6 +1162,8 @@ core_methods! {
     McpTeamRoster => "mcp.team_roster", TeamRoster;
     TeamDispatch => "mcp.team_dispatch", AgentCall;
     TeamFinish => "mcp.team_finish", TeamRun;
+    NewDiscussion => "discussion.create", Conversation;
+    GetDiscussion => "discussion.get", Discussion;
 }
 
 /// A notification the core sends, typed.

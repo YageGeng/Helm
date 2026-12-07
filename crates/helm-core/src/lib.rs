@@ -4,6 +4,7 @@
 
 mod accounts;
 mod delegations;
+mod discussions;
 mod files;
 mod git;
 mod mcp;
@@ -52,6 +53,7 @@ use helm_protocol::core::{
     DeleteSchedule, ListScheduleRuns, ListSchedules, MarkScheduleSeen,
     NewSchedule, RunSchedule, UpdateSchedule,
 };
+use helm_protocol::discussion::{GetDiscussion, NewDiscussion};
 use helm_protocol::model::{
     Conversation, ConversationId, NewConversation, NewProject, NewTask,
 };
@@ -249,6 +251,11 @@ impl CoreServer {
             events.clone(),
             Arc::clone(&delegations),
         ));
+        let discussions = Arc::new(discussions::Discussions::new(
+            store.clone(),
+            events.clone(),
+            Arc::clone(&sessions),
+        ));
         let tasks = tasks::Tasks::builder()
             .paths(self.paths.clone())
             .store(store.clone())
@@ -284,6 +291,7 @@ impl CoreServer {
             profiles: profiles::Profiles::new(store.clone(), events.clone()),
             delegations,
             teams,
+            discussions,
             mcp,
             events,
             version: self.version,
@@ -362,6 +370,7 @@ struct CoreService {
     profiles: profiles::Profiles,
     delegations: Arc<delegations::Delegations>,
     teams: Arc<teams::Teams>,
+    discussions: Arc<discussions::Discussions>,
     /// Tells which conversation an MCP connection serves.
     mcp: Arc<mcp::McpKey>,
     /// What every connection forwards to its client.
@@ -474,15 +483,35 @@ impl CoreService {
                 })
                 .await
             }
+            // A discussion runs its speakers itself (§7.2).
             SendMessage::NAME => {
                 self.handle(params, async |service, send: SendMessage| {
-                    service.sessions.send(send).await
+                    match service.discussions.send(&send).await? {
+                        Some(started) => Ok(started),
+                        None => service.sessions.send(send).await,
+                    }
                 })
                 .await
             }
             CancelTurn::NAME => {
                 self.handle(params, async |service, cancel: CancelTurn| {
+                    if service.discussions.cancel(&cancel.conversation_id).await
+                    {
+                        return Ok(Ack {});
+                    }
                     service.sessions.cancel(cancel).await
+                })
+                .await
+            }
+            NewDiscussion::NAME => {
+                self.handle(params, async |service, new: NewDiscussion| {
+                    service.discussions.create(new).await
+                })
+                .await
+            }
+            GetDiscussion::NAME => {
+                self.handle(params, async |service, get: GetDiscussion| {
+                    service.discussions.get(&get.conversation_id).await
                 })
                 .await
             }

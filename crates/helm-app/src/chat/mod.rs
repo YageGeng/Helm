@@ -2,6 +2,7 @@
 //! permission dock and the composer (`docs/specs/M2-session.md` §2.7).
 
 mod delegation;
+mod discussion;
 mod markdown;
 
 use helm_protocol::core::{
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 use typed_builder::TypedBuilder;
 
 pub(crate) use self::delegation::state_label;
+pub(crate) use self::discussion::DiscussionDraft;
 
 use crate::accounts::Wait;
 use crate::images::PendingImage;
@@ -77,6 +79,9 @@ pub(crate) struct ChatPane {
     /// The delegations the conversation made.
     #[builder(default = signal(Vec::new()))]
     calls: Signal<Vec<helm_protocol::delegation::AgentCall>>,
+    /// The discussion the conversation holds, if it is one.
+    #[builder(default = signal(None))]
+    discussion: Signal<Option<helm_protocol::discussion::Discussion>>,
     /// Files matching the `@` word being typed.
     #[builder(default = signal(Vec::new()))]
     pub(crate) mentions: Signal<Vec<String>>,
@@ -259,6 +264,7 @@ impl Present for ChatContent {
                 }
             }
             Self::UsageLimit(_) => t!("额度已用完").to_owned(),
+            Self::Speech(speech) => format!("{}：{}", speech.name, speech.text),
         }
     }
 }
@@ -403,6 +409,7 @@ impl ChatPane {
         self.load_config(id.clone());
         self.load_queue(id.clone());
         self.load_calls(id.clone());
+        self.load_discussion(id.clone());
         self.send_card.set(false);
         self.load_page(id, None);
     }
@@ -636,6 +643,7 @@ impl ChatPane {
                             .pt(px(16.0))
                             .pb(px(16.0))
                             .gap(px(12.0))
+                            .child(self.speakers_line())
                             .child(when(
                                 move || self.has_older(),
                                 move || {
@@ -902,6 +910,7 @@ impl ChatPane {
                     ))
                     .into_element()
             }
+            "speech" => self.speech_row(seq, content()).into_element(),
             "agent_message" => text_view()
                 .markdown(move || {
                     Some(SharedString::from(markdown::hard_breaks(&shown())))

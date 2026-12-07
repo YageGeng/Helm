@@ -10,13 +10,14 @@ use helm_core::CoreServer;
 use helm_daemon::Server;
 use helm_protocol::core::McpTeamRoster;
 use helm_protocol::core::{
-    AgentDispatch, CancelAgentCall, ClientKind, CoreEndpoint, CoreEvent,
-    ListAgentCalls, ListProjects, ListTodos, McpAgentStatus, McpCancelCall,
-    McpListAgents, McpTools, McpToolsets, ReadCommand, RemoveTodo,
-    RpcNotification, RunCommand, SaveProfile, SaveTeam, TeamDispatch,
-    TeamFinish,
+    AgentDispatch, CancelAgentCall, CancelTurn, ClientKind, CoreEndpoint,
+    CoreEvent, ListAgentCalls, ListProjects, ListTodos, McpAgentStatus,
+    McpCancelCall, McpListAgents, McpTools, McpToolsets, ReadCommand,
+    RemoveTodo, RpcNotification, RunCommand, SaveProfile, SaveTeam,
+    TeamDispatch, TeamFinish,
 };
 use helm_protocol::delegation::{CallId, CallState, MAX_OPEN_CALLS};
+use helm_protocol::discussion::{GetDiscussion, NewDiscussion, Speaker};
 use helm_protocol::model::{
     Conversation, ConversationId, ConversationKind, ConversationStatus,
     NewConversation, NewProject, NewTask, ProjectId, TaskStatus,
@@ -865,5 +866,87 @@ async fn a_teams_leader_hands_out_work_and_finishes_once_it_is_done() {
     let task = store.existing_task(&task.id).await.expect("the task");
     assert_eq!(task.status, TaskStatus::Review);
     assert!(!as_leader.call(McpTools {}).await.expect("sets").team_lead);
+    core.stop().await;
+}
+
+/// A codex speaker called `name`.
+fn speaker(name: &str) -> Speaker {
+    Speaker {
+        id: String::new(),
+        name: name.to_owned(),
+        agent_id: "codex-acp".to_owned(),
+        options: json!({}),
+        role: format!("argues as {name}"),
+        conversation_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_discussion_is_checked_and_kept_without_starting_agents() {
+    let core = TestCore::start("discussion").await;
+    let new = |members: Vec<Speaker>, rounds: u32| {
+        NewDiscussion::builder()
+            .members(members)
+            .chair(speaker("Chair"))
+            .max_rounds(rounds)
+            .build()
+    };
+    core.desktop
+        .call(new(vec![speaker("Ann")], 3))
+        .await
+        .expect_err("too few members");
+    core.desktop
+        .call(new(vec![speaker("Ann"), speaker("Bo")], 6))
+        .await
+        .expect_err("too many rounds");
+    core.desktop
+        .call(new(vec![speaker("Ann"), speaker("chair")], 3))
+        .await
+        .expect_err("a member named as the chair");
+    let mut unknown = speaker("Bo");
+    unknown.agent_id = "nobody".to_owned();
+    core.desktop
+        .call(new(vec![speaker("Ann"), unknown], 3))
+        .await
+        .expect_err("an unknown agent");
+
+    let conversation = core
+        .desktop
+        .call(new(vec![speaker("Ann"), speaker("Bo")], 2))
+        .await
+        .expect("created");
+    assert_eq!(conversation.kind, ConversationKind::Discussion);
+    let discussion = core
+        .desktop
+        .call(GetDiscussion {
+            conversation_id: conversation.id.clone(),
+        })
+        .await
+        .expect("kept");
+    assert_eq!(discussion.max_rounds, 2);
+    assert!(discussion.topic.is_empty());
+    // Ids are the core's; speakers get their conversations when they
+    // first speak.
+    let speakers: Vec<&Speaker> = discussion
+        .members
+        .iter()
+        .chain(std::iter::once(&discussion.chair))
+        .collect();
+    assert!(speakers.iter().all(|s| !s.id.is_empty()));
+    assert!(speakers.iter().all(|s| s.conversation_id.is_none()));
+    // A plain chat is no discussion; cancelling a resting one is a no-op.
+    let chat = core.chat(None, None, json!({})).await;
+    core.desktop
+        .call(GetDiscussion {
+            conversation_id: chat.id,
+        })
+        .await
+        .expect_err("not a discussion");
+    core.desktop
+        .call(CancelTurn {
+            conversation_id: conversation.id,
+        })
+        .await
+        .expect("nothing to cancel");
     core.stop().await;
 }

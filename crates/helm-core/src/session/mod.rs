@@ -26,7 +26,7 @@ use helm_protocol::core::{
 use helm_protocol::daemon::{Kill, List};
 use helm_protocol::model::{
     ChatContent, ConfigOption, Conversation, ConversationId, ConversationKind,
-    StopReason, TurnEnd, UsageLimitItem,
+    ConversationStatus, StopReason, TurnEnd, UsageLimitItem,
 };
 use helm_store::{Store, now_ms};
 use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
@@ -752,6 +752,27 @@ impl Sessions {
     /// Tells whoever waits on turn ends that `id`'s turn is over.
     pub(crate) fn turn_ended(&self, id: &ConversationId) {
         let _ = self.turn_ends.send(id.clone());
+    }
+
+    /// Appends `content` to `id`'s log outside any agent turn, telling
+    /// clients: what a discussion records itself.
+    pub(crate) async fn note(&self, id: &ConversationId, content: ChatContent) {
+        self.recorder_of(id).note(content).await;
+    }
+
+    /// Records `id`'s status and tells clients, for a conversation no
+    /// agent session runs (a discussion).
+    pub(crate) async fn set_status(
+        &self,
+        id: &ConversationId,
+        status: ConversationStatus,
+    ) {
+        self.recorder_of(id).set_status(status).await;
+    }
+
+    /// A recorder of `id` with no session behind it.
+    fn recorder_of(&self, id: &ConversationId) -> Recorder {
+        Recorder::new(id.clone(), self.store.clone(), self.events.clone())
     }
 
     /// The error of a command whose session ended before answering.
